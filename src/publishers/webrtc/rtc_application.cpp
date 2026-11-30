@@ -10,6 +10,8 @@
 
 #include "modules/ice/ice_port_manager.h"
 #include "rtc_private.h"
+#include "rtc_session.h"
+#include "webrtc_publisher.h"
 
 std::shared_ptr<RtcApplication> RtcApplication::Create(const std::shared_ptr<pub::Publisher> &publisher,
 													   const info::Application &application_info,
@@ -66,6 +68,16 @@ bool RtcApplication::DeleteStream(const std::shared_ptr<info::Stream> &info)
 		it++;
 
 		_ice_port->RemoveSession(session->GetIceSessionId());
+
+		// WHEP (ssysm fork): no signalling connection, only the publisher's WHEP session map to clean
+		if (session->IsWhepSession())
+		{
+			if (auto publisher = session->GetPublisher(); publisher != nullptr)
+			{
+				publisher->ReleaseWhepSession(session->GetWhepSessionId());
+			}
+			continue;
+		}
 
 		_rtc_signalling->Disconnect(GetVHostAppName(), stream->GetName(), session->GetPeerSDP());
 	}

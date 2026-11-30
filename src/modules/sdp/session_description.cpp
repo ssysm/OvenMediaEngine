@@ -46,10 +46,19 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	);
 
 	// Append all media lines to a=group:BUNDLE (Currently, OME only supports BUNDLE only)
+	// A rejected m= section (port 0 without bundle-only, RFC 8843) is left out of the groups
+	auto is_rejected = [](const std::shared_ptr<const MediaDescription> &media_description) -> bool {
+		return (media_description->GetPort() == 0) && (media_description->IsBundleOnly() == false);
+	};
+
 	sdp += "a=group:BUNDLE";
 
 	for(auto &media_description : _media_list)
 	{
+		if (is_rejected(media_description))
+		{
+			continue;
+		}
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 
@@ -57,6 +66,10 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	sdp += "a=group:LS";
 	for(auto &media_description : _media_list)
 	{
+		if (is_rejected(media_description))
+		{
+			continue;
+		}
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 

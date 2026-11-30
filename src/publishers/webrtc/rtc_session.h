@@ -22,6 +22,7 @@
 #include "modules/sdp/session_description.h"
 #include "rtc_playlist.h"
 #include "rtc_bandwidth_estimator.h"
+#include "rtc_rtp_rewrite_rule.h"
 
 /*	Node Connection
  * [  RTP_RTCP ]
@@ -107,6 +108,34 @@ public:
 		return _ice_session_id;
 	}
 
+	// WHEP (ssysm fork): a session negotiated over WHEP has no signalling WebSocket, and the player
+	// picked the payload types and extension ids, so each sent packet is rewritten with `rule`.
+	// Must be called before the session is added to the stream.
+	void SetRtpRewriteRule(const std::shared_ptr<const RtcRtpRewriteRule> &rule)
+	{
+		_rtp_rewrite_rule = rule;
+	}
+
+	void SetWhepSessionId(const ov::String &whep_session_id)
+	{
+		_whep_session_id = whep_session_id;
+	}
+
+	const ov::String &GetWhepSessionId() const
+	{
+		return _whep_session_id;
+	}
+
+	bool IsWhepSession() const
+	{
+		return _whep_session_id.IsEmpty() == false;
+	}
+
+	const std::shared_ptr<WebRtcPublisher> &GetPublisher() const
+	{
+		return _publisher;
+	}
+
 	// pub::Session observability overrides
 	std::shared_ptr<ov::Socket> GetSessionTransportSocket() const override
 	{
@@ -166,7 +195,11 @@ private:
 	std::shared_ptr<const SessionDescription> _offer_sdp;
 	std::shared_ptr<const SessionDescription> _peer_sdp;
 	std::shared_ptr<IcePort> _ice_port;
-	std::shared_ptr<http::svr::ws::WebSocketSession> _ws_session;  // Signalling
+	std::shared_ptr<http::svr::ws::WebSocketSession> _ws_session;  // Signalling (nullptr for a WHEP session)
+
+	// WHEP (ssysm fork)
+	std::shared_ptr<const RtcRtpRewriteRule> _rtp_rewrite_rule;
+	ov::String _whep_session_id;
 
 	uint8_t _video_payload_type = 0;
 	uint32_t _video_ssrc = 0;
@@ -246,7 +279,9 @@ private:
 	// video sequence number % MAX_RTP_RECORDS : RtpSentRecord	
 	std::unordered_map<uint16_t, std::shared_ptr<RtpSentLog>> _video_rtp_sent_record_map;
 	std::shared_mutex _rtp_record_map_lock;
-	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number);
+	// `origin_payload_type` is the payload type of the stream's packet (the RTX history key), which a WHEP
+	// session's copy no longer has after the rewrite; -1 takes the packet's own
+	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number, int16_t origin_payload_type = -1);
 	std::shared_ptr<RtpSentLog> TraceRtpSentByVideoSeqNo(uint16_t sequence_number);
 	/////////////////////////////// For NACK
 

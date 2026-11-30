@@ -40,7 +40,8 @@ namespace http::svr
 		Thumbnail = 4,
 		Whip	  = 5,
 		Api		  = 6,
-		Count	  = 7,
+		Whep	  = 7,
+		Count	  = 8,
 	};
 
 	enum class HttpTimingKind : uint8_t

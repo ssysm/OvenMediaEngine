@@ -518,6 +518,9 @@
 							<Ulpfec>false</Ulpfec>
 							<JitterBuffer>false</JitterBuffer>
 							<CreateDefaultPlaylist>true</CreateDefaultPlaylist>
+							<!-- WHEP playback: http(s)://<host>:<Signalling Port>/<app>/<stream>?direction=whep -->
+							<!-- CORS for WHEP requests (all origins are allowed if not set) -->
+							<!-- <CrossDomains><Url>*</Url></CrossDomains> -->
 						</WebRTC>
 						<LLHLS>
 							<ChunkDuration>0.5</ChunkDuration>

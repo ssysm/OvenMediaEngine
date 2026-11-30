@@ -196,6 +196,74 @@ If you use the default configuration, you can stream to the following URL:
 
 We have prepared a test player to make it easy to check if OvenMediaEngine is working. Please see the [Test Player](../quick-start/test-player.md) chapter for more information.
 
+## WHEP Playback
+
+:::info
+WHEP support is maintained in the `ssysm` fork of OvenMediaEngine.
+:::
+
+In addition to its WebSocket signalling, the WebRTC Publisher speaks [WHEP (WebRTC-HTTP Egress Protocol)](https://datatracker.ietf.org/doc/draft-ietf-wish-whep/), so any WHEP player (browser libraries, GStreamer `whepsrc`, OBS, etc.) can play a stream. WHEP uses the same signalling port and needs no extra configuration.
+
+| Request | URL | Description |
+| ------- | --- | ----------- |
+| `POST` | `http(s)://{Host}:{Signalling Port}/{App}/{Stream}[/{Playlist}]?direction=whep` | WHEP endpoint. The body is the player's SDP offer (`Content-Type: application/sdp`). OME answers `201 Created` with the SDP answer, the session URL in `Location`, and an `ETag`. |
+| `PATCH` | the `Location` URL | Trickle ICE (`Content-Type: application/trickle-ice-sdpfrag`), answered with `204 No Content`. OME learns the player's addresses from its connectivity checks, so the candidates are not needed. ICE restarts are answered with `422` — start a new session instead. |
+| `DELETE` | the `Location` URL | Ends the session (`200 OK`). |
+| `OPTIONS` | any of the above | CORS preflight. |
+
+With the default configuration:
+
+* `http://{OvenMediaEngine Host}:3333/app/stream?direction=whep`
+* `https://{OvenMediaEngine Host}:3334/app/stream?direction=whep`
+
+The player makes the offer, so OME answers with the player's payload types, `mid`s and RTP header extension IDs, and rewrites each packet it sends to match. A WHEP session carries **one video and one audio track**: OME accepts the first `recvonly` (or `sendrecv`) video and audio `m=` sections that share a codec with the stream, and rejects the others (port `0`). A player may offer audio only or video only. Supported codecs are the same as the WebSocket signalling: H.264 (`packetization-mode=1`), H.265, VP8, AV1 and Opus. For H.264, OME picks the player's `profile-level-id=42e01f` payload if there is one. RTX is negotiated if the application enables `<Rtx>` and the player offers it. ULPFEC/RED and simulcast are not used with WHEP.
+
+#### Stereo audio
+
+OME sends Opus as it is, so a stereo source stays stereo. For a stereo track, the answer has `a=rtpmap:<pt> OPUS/48000/2` and `a=fmtp:<pt> sprop-stereo=1;stereo=1;...`.
+
+:::warning
+Browsers set up their Opus decoder from their **own** SDP. In WHEP that is the player's offer, so a browser player has to add `stereo=1` to the Opus `a=fmtp` line of its offer before sending it, or the browser mixes the audio down to mono:
+
+```javascript
+const offer = await pc.createOffer();
+// a=fmtp:111 minptime=10;useinbandfec=1  ->  a=fmtp:111 minptime=10;useinbandfec=1;stereo=1
+offer.sdp = offer.sdp.replace(/(a=fmtp:\d+ .*useinbandfec=1)/, '$1;stereo=1');
+await pc.setLocalDescription(offer);
+```
+:::
+
+#### Access control, ICE and CORS
+
+* [SignedPolicy](../access-control/signedpolicy.md) and [AdmissionWebhooks](../access-control/admission-webhooks.md) apply to the `POST` URL just like to the WebSocket URL. The close webhook is sent when the session ends (`DELETE`, ICE timeout, or session expiry).
+* The `?transport=` query parameter and `<DefaultTransport>` work as described in [WebRTC over TCP](webrtc-publishing.md#webrtc-over-tcp). For `relay`/`all`, or with `<TcpRelayForce>`, the TURN servers are sent as `Link: <turn:...>; rel="ice-server"` headers.
+* CORS is set with `<CrossDomains>` in the application's `<Publishers><WebRTC>`. If it is not set, every origin is allowed.
+
+```xml
+<!-- /Server/VirtualHosts/VirtualHost/Applications/Application/Publishers -->
+<WebRTC>
+    ...
+    <CrossDomains>
+        <Url>*.example.com</Url>
+    </CrossDomains>
+</WebRTC>
+```
+
+#### Example
+
+```bash
+curl -i -X POST -H "Content-Type: application/sdp" --data-binary @offer.sdp \
+     "http://localhost:3333/app/stream?direction=whep"
+
+HTTP/1.1 201 Created
+Content-Type: application/sdp
+ETag: "kD2kx9sQb1LmT0aZ"
+Location: /app/stream/Xb5...Qe?direction=whep
+...
+
+curl -i -X DELETE "http://localhost:3333/app/stream/Xb5...Qe?direction=whep"
+```
+
 ## Adaptive Bitrates Streaming (ABR)
 
 OvenMediaEngine provides adaptive bitrate streaming over WebRTC. OvenPlayer can also play and display OvenMediaEngine's WebRTC ABR URL.

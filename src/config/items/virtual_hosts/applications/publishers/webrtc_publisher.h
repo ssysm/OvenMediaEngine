@@ -8,6 +8,7 @@
 //==============================================================================
 #pragma once
 
+#include "../../../common/cross_domain_support.h"
 #include "publisher.h"
 
 namespace cfg
@@ -36,7 +37,7 @@ namespace cfg
 					}
 				};
 
-				struct WebrtcPublisher : public Publisher
+				struct WebrtcPublisher : public Publisher, public cmn::CrossDomainSupport
 				{
 					PublisherType GetType() const override
 					{
@@ -62,6 +63,8 @@ namespace cfg
 						Register<Optional>("PlayoutDelay", &_playout_delay);
 						Register<Optional>("JitterBuffer", &_jitter_buffer);
 						Register<Optional>("CreateDefaultPlaylist", &_create_default_playlist);
+						// CORS for WHEP requests (ssysm fork); "*" if not set
+						Register<Optional>("CrossDomains", &_cross_domains);
 						Register<Optional>("BandwidthEstimation", &_bwe, [=]() -> std::shared_ptr<ConfigError> { return nullptr; }, [=]() -> std::shared_ptr<ConfigError> {
 								if (_bwe.UpperCaseString() == "REMB")
 								{

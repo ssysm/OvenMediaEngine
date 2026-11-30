@@ -109,6 +109,8 @@ namespace http::svr
 				return "whip";
 			case HttpTimingHandler::Api:
 				return "api";
+			case HttpTimingHandler::Whep:
+				return "whep";
 			case HttpTimingHandler::Unknown:
 			default:
 				return "unknown";
@@ -524,6 +526,10 @@ namespace http::svr
 		{
 			PrepopulateHandler(HttpTimingHandler::Whip);
 		}
+		if (pubs.GetWebrtc().IsParsed())
+		{
+			PrepopulateHandler(HttpTimingHandler::Whep);
+		}
 		if (bind.GetManagers().GetApi().IsParsed())
 		{
 			PrepopulateHandler(HttpTimingHandler::Api);
@@ -607,6 +613,11 @@ namespace http::svr
 				add_dur(HttpTimingKind::Image, false, "200");
 				break;
 			case HttpTimingHandler::Whip:
+				add_dur(HttpTimingKind::Offer, false, "201");
+				add_dur(HttpTimingKind::Ice, false, "204");
+				add_dur(HttpTimingKind::Teardown, false, "200");
+				break;
+			case HttpTimingHandler::Whep:
 				add_dur(HttpTimingKind::Offer, false, "201");
 				add_dur(HttpTimingKind::Ice, false, "204");
 				add_dur(HttpTimingKind::Teardown, false, "200");

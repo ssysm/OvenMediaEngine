@@ -4,6 +4,30 @@ This file tracks all features, fixes, CI workflows, and modifications maintained
 
 ---
 
+## 2026-11-29
+
+### Added
+- **WHEP (WebRTC-HTTP Egress Protocol) playback in the WebRTC Publisher** (draft-ietf-wish-whep), alongside the stock WebSocket signalling
+  - Endpoints on the existing WebRTC signalling port(s), no extra bind config:
+    - `POST http(s)://<host>:<port>/<app>/<stream>[/<playlist>]?direction=whep` (`application/sdp` offer → `201 Created` with SDP answer, `Location`, quoted `ETag`, and TURN `Link: <...>; rel="ice-server"` headers for `?transport=relay|all` / `<TcpRelayForce>`)
+    - `PATCH <Location>` (`application/trickle-ice-sdpfrag`): trickle → `204`, `If-Match` mismatch → `412`, ICE restart → `422`
+    - `DELETE <Location>` → `200`; `OPTIONS` CORS preflight with `Accept-Post`/`Accept-Patch`; wrong Content-Type → `415`
+  - Client-offer negotiation (`WhepNegotiator`): answers with the player's mids, payload types and RTP header-extension IDs; one video + one audio track per session (extra/unsupported `m=` sections rejected with port 0, audio-only/video-only offers supported); H.264 (`packetization-mode=1`, prefers `42e01f`), H.265, VP8, AV1, Opus; RTX when `<Rtx>` is enabled and offered. RED/ULPFEC and simulcast are not negotiated.
+  - **Stereo audio**: the Opus answer carries the stream's `OPUS/48000/2` + `sprop-stereo=1;stereo=1` for stereo tracks; Opus is passed through untouched (docs note that browser players must add `stereo=1` to their offer's Opus fmtp).
+  - Per-session RTP rewrite (`RtcRtpRewriteRule`): each sent packet (incl. RTX) is mapped from OME's fixed payload types/extension IDs to the player's; un-negotiated extensions become RFC 8285 padding.
+  - SignedPolicy / AdmissionWebhooks (incl. redirect, lifetime and close webhook), `?transport=` / `<DefaultTransport>` candidate policy, session expiry and ICE timeout cleanup behave like the WebSocket flow.
+  - New optional app config `<Publishers><WebRTC><CrossDomains>` (CORS for WHEP; all origins if unset).
+  - New HTTP request timing handler label `whep` (`HttpTimingHandler::Whep`).
+  - New files: `src/modules/whep/*` (kept separate from upstream `modules/whip`), `src/publishers/webrtc/whep_negotiator.*`, `rtc_rtp_rewrite_rule.*`, `whep_negotiator_test.cpp`.
+  - Docs: `docs/streaming/webrtc-publishing.md` (WHEP Playback section); example: `misc/conf_examples/Server.xml`.
+
+### Changed
+- `RtcSession` (`src/publishers/webrtc/rtc_session.*`): treats a rejected (port 0) video section like a rejected audio one (no video sent, playlist still resolved from the offered codec); WebSocket notifications are skipped when there is no signalling session; `RecordRtpSent()` can record the stream's original payload type (RTX history key).
+- `RtcApplication::DeleteStream()` releases WHEP sessions instead of calling the WebSocket signalling `Disconnect()`.
+- `SessionDescription::UpdateData()` (`src/modules/sdp/session_description.cpp`): rejected `m=` sections (port 0 without `bundle-only`) are left out of `a=group:BUNDLE`/`a=group:LS` (RFC 8843).
+
+---
+
 ## 2026-11-27
 
 ### Changed

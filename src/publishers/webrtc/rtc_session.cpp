@@ -118,6 +118,8 @@ bool RtcSession::Start()
 	bool remb_enabled = false;
 	// The audio payload type the offer proposed, used to find the playlist if the player rejects every audio slot
 	uint8_t offered_audio_payload_type = 0;
+	// Likewise for video, if the player rejects the video section (e.g. an audio-only WHEP player)
+	uint8_t offered_video_payload_type = 0;
 	// RFC3264
 	// For each "m=" line in the offer, there MUST be a corresponding "m=" line in the answer.
 	for (size_t i = 0; i < peer_media_desc_list.size(); i++)
@@ -142,6 +144,19 @@ bool RtcSession::Start()
 			}
 
 			logtd("The player rejected audio slot %zu (mid: %s)", _audio_slots.size() - 1, slot.mid.CStr());
+			continue;
+		}
+
+		if (offer_media_desc->GetMediaType() == MediaDescription::MediaType::Video && peer_media_desc->GetPort() == 0 && peer_media_desc->IsBundleOnly() == false)
+		{
+			// The player rejected the video section: no video is sent
+			auto offered_payload = offer_media_desc->GetFirstPayload();
+			if (offered_video_payload_type == 0 && offered_payload != nullptr)
+			{
+				offered_video_payload_type = offered_payload->GetId();
+			}
+
+			logtd("The player rejected the video section (mid: %s)", offer_media_desc->GetMid().value_or("").CStr());
 			continue;
 		}
 
@@ -228,7 +243,8 @@ bool RtcSession::Start()
 	// Get Playlist
 	// If the player rejected every audio slot, no audio is sent, but the playlist is still the one the offer was built for
 	auto playlist_audio_payload_type = (_audio_payload_type != 0) ? _audio_payload_type : offered_audio_payload_type;
-	_playlist = std::static_pointer_cast<RtcStream>(GetStream())->GetRtcPlaylist(_file_name, CodecIdFromPayloadTypeNumber(_video_payload_type), CodecIdFromPayloadTypeNumber(playlist_audio_payload_type));
+	auto playlist_video_payload_type = (_video_payload_type != 0) ? _video_payload_type : offered_video_payload_type;
+	_playlist = std::static_pointer_cast<RtcStream>(GetStream())->GetRtcPlaylist(_file_name, CodecIdFromPayloadTypeNumber(playlist_video_payload_type), CodecIdFromPayloadTypeNumber(playlist_audio_payload_type));
 	if (_playlist == nullptr)
 	{
 		logte("Failed to get the playlist (%s/%s/%s) because there is no available rendition", GetApplication()->GetVHostAppName().CStr(), GetStream()->GetName().CStr(), _file_name.CStr());
@@ -447,6 +463,12 @@ uint64_t RtcSession::GetNextHigherBitrateBps() const
 
 bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &playlist) const
 {
+	// A WHEP session has no signalling channel to notify
+	if (_ws_session == nullptr)
+	{
+		return true;
+	}
+
 	auto ws_response = std::static_pointer_cast<http::svr::ws::WebSocketResponse>(_ws_session->GetResponse());
 	if (ws_response == nullptr)
 	{
@@ -476,6 +498,12 @@ bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &play
 
 bool RtcSession::SendRenditionChanged(const std::shared_ptr<const RtcRendition> &rendition) const
 {
+	// A WHEP session has no signalling channel to notify
+	if (_ws_session == nullptr)
+	{
+		return true;
+	}
+
 	auto ws_response = std::static_pointer_cast<http::svr::ws::WebSocketResponse>(_ws_session->GetResponse());
 	if (ws_response == nullptr)
 	{
@@ -726,6 +754,12 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 
 	SetAbsSendTime(copy_packet, ov::Clock::NowMSec());
 
+	// WHEP: into the player's payload types and extension ids (after the extensions above are written)
+	if (_rtp_rewrite_rule != nullptr)
+	{
+		_rtp_rewrite_rule->Apply(*copy_packet, copy_packet->IsVideoPacket());
+	}
+
 	// rtp_rtcp -> srtp -> dtls -> Edge Node(RtcSession)
 	// Packet loss simulation codes
 	// if (ov::Random::GenerateUInt32(1, 33) != 10)
@@ -751,7 +785,7 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		}
 	}
 
-	RecordRtpSent(copy_packet, session_packet->SequenceNumber(), media_transport_cc_enabled ? _wide_sequence_number : 0);
+	RecordRtpSent(copy_packet, session_packet->SequenceNumber(), media_transport_cc_enabled ? _wide_sequence_number : 0, session_packet->PayloadType());
 
 	if (media_transport_cc_enabled)
 	{
@@ -798,7 +832,7 @@ bool RtcSession::SetAbsSendTime(const std::shared_ptr<RtpPacket> &rtp_packet, ui
 	return true;
 }
 
-bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number)
+bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number, int16_t origin_payload_type)
 {
 	if (rtp_packet == nullptr)
 	{
@@ -809,7 +843,7 @@ bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packe
 	sent_log->_sequence_number = rtp_packet->SequenceNumber();
 	sent_log->_wide_sequence_number = wide_sequence_number;
 	sent_log->_track_id = rtp_packet->GetTrackId();
-	sent_log->_payload_type = rtp_packet->PayloadType();
+	sent_log->_payload_type = (origin_payload_type >= 0) ? static_cast<uint8_t>(origin_payload_type) : rtp_packet->PayloadType();
 	sent_log->_origin_sequence_number = origin_sequence_number;
 	sent_log->_timestamp = rtp_packet->Timestamp();
 	sent_log->_marker = rtp_packet->Marker();
@@ -950,6 +984,12 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 			{
 				// The retransmitted payload is the stream's FEC packet, which names its packets in the stream's numbering
 				UlpfecGenerator::ShiftSequenceNumberBase(copy_rtx_packet.get(), static_cast<uint16_t>(sent_log->_sequence_number - sent_log->_origin_sequence_number));
+			}
+
+			if (_rtp_rewrite_rule != nullptr)
+			{
+				// RTX is only negotiated for video
+				_rtp_rewrite_rule->Apply(*copy_rtx_packet, true);
 			}
 
 			_rtp_rtcp->SendRtpPacket(copy_rtx_packet);

@@ -15,11 +15,13 @@
 #include "base/ovlibrary/delay_queue.h"
 #include "base/ovlibrary/message_thread.h"
 #include "base/publisher/publisher.h"
+#include "modules/whep/whep_server.h"
 #include "rtc_application.h"
 
 class WebRtcPublisher : public pub::Publisher,
 						public IcePortObserver,
-						public RtcSignallingObserver
+						public RtcSignallingObserver,
+						public WhepObserver
 {
 public:
 	static std::shared_ptr<WebRtcPublisher> Create(const cfg::Server &server_config, const std::shared_ptr<MediaRouterInterface> &router);
@@ -62,9 +64,23 @@ public:
 							   const std::shared_ptr<const SessionDescription> &offer_sdp,
 							   NegotiationResult result) override;
 
+	// WhepObserver Implementation (ssysm fork)
+	WhepObserver::Answer OnWhepOffer(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									 const std::shared_ptr<const SessionDescription> &offer_sdp) override;
+	WhepObserver::Answer OnWhepPatch(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									 const ov::String &session_id,
+									 const ov::String &if_match,
+									 const ov::String &ice_ufrag) override;
+	WhepObserver::Answer OnWhepDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									  const ov::String &session_id) override;
+
+	// Forgets a WHEP session whose stream is being deleted (the stream tears the session down itself)
+	void ReleaseWhepSession(const ov::String &whep_session_id);
+
 protected:
 	bool StartSignallingServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
 	bool StartICEPorts(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
+	bool StartWhepServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
 
 private:
 	enum class MessageCode : uint32_t
@@ -83,6 +99,24 @@ private:
 	};
 
 	bool DisconnectSessionInternal(const std::shared_ptr<RtcSession> &session);
+
+	// WHEP (ssysm fork)
+	struct WhepSessionContext
+	{
+		std::shared_ptr<RtcSession> session;
+		ov::String entity_tag;
+		// The ice-ufrag of the player's offer; another one in a PATCH means an ICE restart
+		ov::String peer_ice_ufrag;
+		std::shared_ptr<const http::svr::HttpRequest> request;
+	};
+
+	std::vector<RtcIceCandidate> CollectIceCandidates(const std::shared_ptr<const ov::Url> &url);
+	// Removes the WHEP session from the map; returns nullopt if another thread already took it
+	std::optional<WhepSessionContext> TakeWhepSession(const ov::String &whep_session_id);
+	std::optional<WhepSessionContext> FindWhepSession(const ov::String &whep_session_id);
+	// Tears down a WHEP session taken from the map. From an IcePort callback, the ICE session is removed
+	// by IcePort's timer instead of here.
+	void TerminateWhepSession(const WhepSessionContext &context, bool send_close_webhooks, bool from_ice_callback);
 
 	//--------------------------------------------------------------------
 	// Implementation of Publisher
@@ -110,6 +144,11 @@ private:
 
 	std::shared_ptr<IcePort> _ice_port;
 	std::shared_ptr<RtcSignallingServer> _signalling_server;
+
+	// WHEP (ssysm fork)
+	std::shared_ptr<WhepServer> _whep_server;
+	std::mutex _whep_session_map_lock;
+	std::map<ov::String, WhepSessionContext> _whep_session_map;
 
 	// for special purpose log - Deprecated
 	// ov::DelayQueue _timer;
