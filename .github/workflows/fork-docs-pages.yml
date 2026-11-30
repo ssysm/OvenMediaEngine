@@ -1,0 +1,113 @@
+# Fork-only workflow: builds docs/ with the standalone Docusaurus site in website/ and
+# publishes it to this fork's GitHub Pages (https://<owner>.github.io/<repo>/).
+#
+# Kept in its own file (and website/ is fork-only) so upstream edits never conflict with it.
+#
+# One-time setup: Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+# The site URL follows the Pages configuration (custom domains included); repository variables
+# DOCS_URL (e.g. https://docs.example.com) and DOCS_BASE_URL (e.g. /) override it.
+
+name: Fork Docs (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - ssysm
+    paths:
+      - 'docs/**'
+      - 'website/**'
+      - '.github/workflows/fork-docs-pages.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'website/**'
+      - '.github/workflows/fork-docs-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-docs-pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build docs
+    # Never run in the upstream repository, only in forks
+    if: github.repository_owner != 'OvenMediaLabs'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: website/package-lock.json
+
+      # The Pages URL as GitHub serves it (custom domains included); pull requests may not read it
+      - name: Get Pages URL
+        id: pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Resolve site URL
+        id: site
+        env:
+          DOCS_URL_VAR: ${{ vars.DOCS_URL }}
+          DOCS_BASE_URL_VAR: ${{ vars.DOCS_BASE_URL }}
+          PAGES_ORIGIN: ${{ steps.pages.outputs.origin }}
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          # Priority: repository variables, then the configured Pages URL, then <owner>.github.io/<repo>
+          url="${DOCS_URL_VAR:-${PAGES_ORIGIN:-https://${owner}.github.io}}"
+          if [ -n "${DOCS_BASE_URL_VAR}" ]; then
+            base="${DOCS_BASE_URL_VAR}"
+          elif [ -n "${PAGES_ORIGIN}" ]; then
+            base="${PAGES_BASE_PATH%/}/"
+          else
+            base="/${repo}/"
+          fi
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
+          echo "Publishing to ${url}${base}"
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Build
+        working-directory: website
+        env:
+          DOCS_URL: ${{ steps.site.outputs.url }}
+          DOCS_BASE_URL: ${{ steps.site.outputs.base }}
+          DOCS_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          DOCS_BRANCH: ssysm
+        run: npm run build
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/build
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.repository_owner != 'OvenMediaLabs' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
