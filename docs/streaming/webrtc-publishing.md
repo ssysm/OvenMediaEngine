@@ -273,7 +273,16 @@ With the default configuration:
 * `http://{OvenMediaEngine Host}:3333/app/stream?direction=whep`
 * `https://{OvenMediaEngine Host}:3334/app/stream?direction=whep`
 
-The player makes the offer, so OME answers with the player's payload types, `mid`s and RTP header extension IDs, and rewrites each packet it sends to match. A WHEP session carries **one video and one audio track**: OME accepts the first `recvonly` (or `sendrecv`) video and audio `m=` sections that share a codec with the stream, and rejects the others (port `0`). A player may offer audio only or video only. Supported codecs are the same as the WebSocket signalling: H.264 (`packetization-mode=1`), H.265, VP8, AV1 and Opus. For H.264, OME picks the player's `profile-level-id=42e01f` payload if there is one. RTX is negotiated if the application enables `<Rtx>` and the player offers it. ULPFEC/RED and simulcast are not used with WHEP.
+The player makes the offer, so OME answers with the player's payload types, `mid`s and RTP header extension IDs, and rewrites each packet it sends to match. A WHEP session carries **one video and one audio track**: OME accepts the first `recvonly` (or `sendrecv`) video and audio `m=` sections that share a codec with the stream, and rejects the others (port `0`). A player may offer audio only or video only. Supported codecs are the same as the WebSocket signalling: H.264 (`packetization-mode=1`), H.265, VP8, AV1 and Opus. For H.264, OME picks the player's `profile-level-id=42e01f` payload if there is one. Simulcast is not used with WHEP.
+
+#### Resilience, ABR and `?rendition=`
+
+WHEP sessions share the same WebRTC publisher resilience features as WebSocket sessions when enabled on the application and offered by the player:
+
+* **RTX & RED/ULPFEC:** RTX is negotiated when `<Rtx>` is enabled and the player offers it. When `<Ulpfec>` is enabled and the player offers both `red` and `ulpfec` (and optionally `rtx` for `red`), OME negotiates RED + ULPFEC (+ RED-RTX) and rewrites both the outer RTP payload type and the inner RED block payload types (plus ULPFEC parity headers). Players that do not offer RED/ULPFEC automatically receive raw RTP packets.
+* **TWCC, ABR, SendPacing & VideoShedding:** `transport-wide-cc` (along with `a=rtcp-fb:<pt> transport-cc`) and `abs-send-time` are negotiated when enabled by `<BandwidthEstimation>` and offered by the player, enabling server-side `<WebRtcAutoAbr>`, `<SendPacing>`, and `<VideoShedding>` on WHEP sessions.
+* **PlayoutDelay:** `<PlayoutDelay>` (including `<Adaptive>true</Adaptive>` when RED+ULPFEC is not active) is negotiated whenever the player offers the `playout-delay` RTP header extension.
+* **Initial rendition (`?rendition=`):** Append `&rendition=<Name>` to the `POST` URL of a playlist (for example `http://{Host}:3333/app/stream/master?direction=whep&rendition=720p`) to start on a specific rendition and pin the session to it (disabling automatic ABR). See [`?rendition` query parameter](webrtc-publishing.md#rendition-query-parameter).
 
 #### Stereo audio
 

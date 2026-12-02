@@ -15,6 +15,7 @@
 #include <base/publisher/stream.h>
 #include <modules/http/server/http_request_timing.h>
 #include <monitoring/openmetrics/frame_latency.h>
+#include <monitoring/openmetrics/webrtc_resilience_metrics.h>
 #include <orchestrator/orchestrator.h>
 #include <publishers/publishers.h>
 
@@ -476,6 +477,7 @@ namespace api::v2
 							"Audio sample rate in hertz.");
 			b.DeclareFamily("ome_track_channels", MetricType::Gauge, "",
 							"Number of audio channels.");
+			mon::openmetrics::DeclareWebRtcStreamResilienceFamilies(b);
 
 			for (const auto &entry : scoped_streams)
 			{
@@ -598,7 +600,18 @@ namespace api::v2
 				emit_stream_level(MakeStreamLabels(entry.vhost_name, entry.app_name, in_sm, ""), in_sm, true);
 				for (const auto &out_sm : entry.output_streams)
 				{
-					emit_stream_level(MakeStreamLabels(entry.vhost_name, entry.app_name, in_sm, out_sm->GetName().CStr()), out_sm, false);
+					auto out_labels = MakeStreamLabels(entry.vhost_name, entry.app_name, in_sm, out_sm->GetName().CStr());
+					emit_stream_level(out_labels, out_sm, false);
+					if (orchestrator != nullptr)
+					{
+						if (auto pub_stream = orchestrator->GetPublisherStream(PublisherType::Webrtc, out_sm); pub_stream != nullptr)
+						{
+							if (auto res_snap = pub_stream->GetStreamWebRtcResilienceSnapshot(); res_snap.has_value())
+							{
+								mon::openmetrics::AppendWebRtcStreamResilienceSamples(b, out_labels, *res_snap);
+							}
+						}
+					}
 				}
 			}
 		}
@@ -774,6 +787,7 @@ namespace api::v2
 							"LL-HLS and HLS session HTTP request duration summary.");
 			b.DeclareFamily("ome_session_http_request_processing_seconds", MetricType::Summary, "seconds",
 							"LL-HLS session HTTP request processing time summary.");
+			mon::openmetrics::DeclareWebRtcSessionResilienceFamilies(b);
 
 			auto *http_timing = http::svr::HttpRequestTimingManager::GetInstance();
 			bool http_enabled = http_timing->IsEnabled();
@@ -821,6 +835,11 @@ namespace api::v2
 										l_min.push_back({"method", "tcp_min"});
 										b.AddGauge("ome_session_rtt_seconds", l_min, tcp_rtt.min_rtt_seconds);
 									}
+								}
+
+								if (auto res_snap = session->GetSessionWebRtcResilienceSnapshot(); res_snap.has_value())
+								{
+									mon::openmetrics::AppendWebRtcSessionResilienceSamples(b, slabels, *res_snap);
 								}
 							}
 							else if (pt == PublisherType::LLHls || pt == PublisherType::Hls || pt == PublisherType::Ovt)

@@ -24,6 +24,8 @@
 #include "rtc_common_types.h"
 #include "rtc_rtp_rewrite_rule.h"
 #include "rtc_stream.h"
+#include "whep_negotiator.h"
+#include <modules/sdp/sdp_regex_pattern.h>
 
 namespace
 {
@@ -603,14 +605,35 @@ TEST_F(RtcSessionNackTest, PaddingReplayCoalescesAndRespectsMeasuredRateBudget)
 	EXPECT_TRUE(wire->rtp_packets.empty());
 }
 
-// RED, ULPFEC, codec RTX, and RED-RTX capabilities are negotiated and enforced independently.
+// RED, ULPFEC, codec RTX, RED-RTX, NACK, and TWCC capabilities are negotiated and enforced independently.
 TEST_F(RtcSessionNackTest, IndependentRedUlpfecAndRedRtxCapabilities)
 {
-	auto make_peer_media = [](bool with_red, bool with_ulpfec, bool with_codec_rtx, bool with_red_rtx, uint8_t red_rtx_apt = static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE)) {
+	auto make_peer_media = [](bool with_red,
+							  bool with_ulpfec,
+							  bool with_codec_rtx,
+							  bool with_red_rtx,
+							  uint8_t red_rtx_apt = static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+							  bool with_codec_nack = true,
+							  bool with_red_nack = false,
+							  bool with_twcc_ext = false,
+							  bool with_codec_twcc_fb = false,
+							  bool with_red_twcc_fb = false) {
 		MediaDescription desc;
 		desc.SetMediaType(MediaDescription::MediaType::Video);
+		if (with_twcc_ext)
+		{
+			desc.AddExtmap(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID, RTP_HEADER_EXTENSION_TRANSPORT_CC_ATTRIBUTE);
+		}
 		auto video = std::make_shared<PayloadAttr>();
 		video->SetRtpmap(kVideoPayloadType, "VP8", 90000);
+		if (with_codec_nack)
+		{
+			video->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
+		}
+		if (with_codec_twcc_fb)
+		{
+			video->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+		}
 		desc.AddPayload(video);
 		if (with_codec_rtx)
 		{
@@ -623,6 +646,14 @@ TEST_F(RtcSessionNackTest, IndependentRedUlpfecAndRedRtxCapabilities)
 		{
 			auto red = std::make_shared<PayloadAttr>();
 			red->SetRtpmap(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE), "red", 90000);
+			if (with_red_nack)
+			{
+				red->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
+			}
+			if (with_red_twcc_fb)
+			{
+				red->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+			}
 			desc.AddPayload(red);
 		}
 		if (with_ulpfec)
@@ -693,6 +724,62 @@ TEST_F(RtcSessionNackTest, IndependentRedUlpfecAndRedRtxCapabilities)
 	ReceiveNack({400});
 	ASSERT_EQ(wire->rtp_packets.size(), 1u);
 	EXPECT_EQ(RtpPacket(wire->rtp_packets[0]).PayloadType(), kVideoPayloadType + 1);
+
+	// Case 4: Matching RTX payloads WITHOUT generic nack feedback (or with only nack pli) must disable RTX/RED-RTX
+	wire->rtp_packets.clear();
+	auto no_nack_desc = make_peer_media(/*red=*/false, /*ulpfec=*/false, /*codec_rtx=*/true, /*red_rtx=*/false,
+										static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+										/*with_codec_nack=*/false, /*with_red_nack=*/false);
+	no_nack_desc.GetPayload(kVideoPayloadType)->EnableRtcpFb(PayloadAttr::RtcpFbType::NackPli, true);
+	NegotiateVideoCapabilities(no_nack_desc, kVideoPayloadType);
+	EXPECT_FALSE(session->IsRtxEnabled());
+	EXPECT_FALSE(session->IsRedRtxEnabled());
+	ReceiveNack({400, 999});
+	EXPECT_TRUE(wire->rtp_packets.empty());
+	EXPECT_EQ(session->GetSessionWebRtcResilienceSnapshot()->rtx_dropped_miss, 0u);
+
+	// Case 5: RED-RTX enabled when generic nack is on RED PT (even without nack on codec PT),
+	//         and disabled when generic nack is absent from both RED PT and codec PT.
+	NegotiateVideoCapabilities(
+		make_peer_media(/*red=*/true, /*ulpfec=*/true, /*codec_rtx=*/true, /*red_rtx=*/true,
+						static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						/*with_codec_nack=*/false, /*with_red_nack=*/true),
+		kVideoPayloadType);
+	EXPECT_FALSE(session->IsRtxEnabled());
+	EXPECT_TRUE(session->IsRedRtxEnabled());
+
+	NegotiateVideoCapabilities(
+		make_peer_media(/*red=*/true, /*ulpfec=*/true, /*codec_rtx=*/true, /*red_rtx=*/true,
+						static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						/*with_codec_nack=*/false, /*with_red_nack=*/false),
+		kVideoPayloadType);
+	EXPECT_FALSE(session->IsRtxEnabled());
+	EXPECT_FALSE(session->IsRedRtxEnabled());
+
+	// Case 6: TWCC requires BOTH transport-wide-cc extmap AND a=rtcp-fb:<pt> transport-cc (codec PT or RED PT)
+	NegotiateVideoCapabilities(
+		make_peer_media(false, false, false, false, static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						false, false, /*with_twcc_ext=*/true, /*with_codec_twcc_fb=*/false, /*with_red_twcc_fb=*/false),
+		kVideoPayloadType);
+	EXPECT_FALSE(session->IsVideoTransportCcEnabled());
+
+	NegotiateVideoCapabilities(
+		make_peer_media(false, false, false, false, static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						false, false, /*with_twcc_ext=*/false, /*with_codec_twcc_fb=*/true, /*with_red_twcc_fb=*/false),
+		kVideoPayloadType);
+	EXPECT_FALSE(session->IsVideoTransportCcEnabled());
+
+	NegotiateVideoCapabilities(
+		make_peer_media(false, false, false, false, static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						false, false, /*with_twcc_ext=*/true, /*with_codec_twcc_fb=*/true, /*with_red_twcc_fb=*/false),
+		kVideoPayloadType);
+	EXPECT_TRUE(session->IsVideoTransportCcEnabled());
+
+	NegotiateVideoCapabilities(
+		make_peer_media(true, true, false, false, static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+						false, false, /*with_twcc_ext=*/true, /*with_codec_twcc_fb=*/false, /*with_red_twcc_fb=*/true),
+		kVideoPayloadType);
+	EXPECT_TRUE(session->IsVideoTransportCcEnabled());
 }
 
 // Concurrent ProcessNACK calls (as when StreamWorkerCount=0) safely enqueue without racing on RTX token bucket.
@@ -866,7 +953,7 @@ protected:
 	void ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &pkt) { session->ProcessOutgoingRtp(pkt); }
 	void StopSendThread() { session->StopSendThread(); }
 	size_t GetSendQueueSize() const { return session->GetSendQueueSize(); }
-	uint64_t GetSendQueueDrops() const { return session->_send_queue_drops.load(); }
+	uint64_t GetSendQueueDrops() const { return session->_resilience_counters.GetSendQueueDroppedPackets(); }
 	static constexpr size_t HardDropQueueCap() { return RtcSession::kHardDropQueuePackets; }
 
 	void OpenSendQueueWithoutThread()
@@ -967,6 +1054,61 @@ protected:
 	int CurrentPlayoutMaxMs() const { return session->_playout_max_ms.load(std::memory_order_relaxed); }
 	uint16_t VideoRtpSeqNo() const { return session->_video_rtp_sequence_number; }
 	bool IsShedding() const { return session->_shedding; }
+	bool IsAutoAbrEnabled() const { return session->_auto_abr.load(std::memory_order_acquire); }
+
+	std::shared_ptr<RtcSession> SetupWhepSessionForTest(const std::shared_ptr<const SessionDescription> &local_sdp,
+														const std::shared_ptr<const SessionDescription> &peer_sdp,
+														const std::shared_ptr<const RtcRtpRewriteRule> &rewrite_rule,
+														const ov::String &initial_rendition,
+														const std::shared_ptr<RtcPlaylist> &playlist,
+														const std::shared_ptr<RecordingNode> &wire)
+	{
+		auto whep_session = std::make_shared<RtcSession>(
+			info::Session(*stream, local_sdp->GetSessionId()), nullptr, nullptr, stream, "master",
+			local_sdp, peer_sdp, nullptr, 0, nullptr,
+			initial_rendition, rewrite_rule);
+		whep_session->SetWhepSessionId("whep-test-id");
+
+		auto peer_video = peer_sdp->GetMediaList()[0];
+		whep_session->_video_payload_type = peer_video->GetFirstPayload()->GetId();
+		whep_session->_video_ssrc		  = local_sdp->GetMediaList()[0]->GetSsrc().value_or(1111);
+		whep_session->NegotiateVideoCapabilities(*peer_video);
+
+		whep_session->_playlist = playlist;
+		whep_session->_auto_abr.store(playlist->IsWebRtcAutoAbr(), std::memory_order_release);
+		whep_session->_current_rendition = playlist->GetFirstRendition();
+		if (whep_session->_initial_rendition.IsEmpty() == false)
+		{
+			if (auto req = playlist->GetRendition(whep_session->_initial_rendition); req != nullptr)
+			{
+				whep_session->_current_rendition = req;
+				whep_session->_auto_abr.store(false, std::memory_order_release);
+			}
+		}
+		whep_session->PublishTrackDemand();
+
+		whep_session->_rtp_rtcp = std::make_shared<RtpRtcp>(nullptr);
+		EXPECT_TRUE(whep_session->_rtp_rtcp->AddRtpSender(whep_session->_video_payload_type, whep_session->_video_ssrc, 90000, "scname"));
+		whep_session->_rtp_rtcp->RegisterNextNode(wire);
+		EXPECT_TRUE(whep_session->_rtp_rtcp->Start());
+		EXPECT_TRUE(whep_session->pub::Session::Start());
+		return whep_session;
+	}
+
+	static bool SessionAutoAbr(const std::shared_ptr<RtcSession> &s)
+	{
+		return s->_auto_abr.load(std::memory_order_acquire);
+	}
+
+	static std::shared_ptr<const RtcRendition> SessionCurrentRendition(const std::shared_ptr<RtcSession> &s)
+	{
+		return s->GetCurrentRendition();
+	}
+
+	static void SessionProcessOutgoingRtp(const std::shared_ptr<RtcSession> &s, const std::shared_ptr<RtpPacket> &pkt)
+	{
+		s->ProcessOutgoingRtp(pkt);
+	}
 	void SetupRecordingSession(const std::shared_ptr<RtcPlaylist> &playlist,
 							   const std::shared_ptr<const RtcRendition> &rendition,
 							   const std::shared_ptr<RecordingNode> &wire,
@@ -1988,4 +2130,394 @@ TEST_F(RtcSessionTest, SendThreadPacingWakesPromptlyOnShutdownDuringWait)
 	// Must exit promptly (far below the ~2.25 s pacing wait) and must NOT send packet #56.
 	EXPECT_LT(stop_ms, 500);
 	EXPECT_EQ(wire->SnapshotPackets().size(), 55u);
+}
+
+TEST_F(RtcSessionNackTest, ResilienceMetricsTrackRtxSentAndDropReasons)
+{
+	// 1. Successful RTX send + NACK miss (unknown seq_no)
+	LogSentVideoPacket(10);
+	ReceiveNack({10, 999});
+
+	auto sess_snap	 = session->GetSessionWebRtcResilienceSnapshot();
+	auto stream_snap = stream->GetStreamWebRtcResilienceSnapshot();
+	ASSERT_TRUE(sess_snap.has_value());
+	ASSERT_TRUE(stream_snap.has_value());
+	EXPECT_EQ(sess_snap->rtx_sent_packets, 1u);
+	EXPECT_EQ(sess_snap->rtx_dropped_miss, 1u);
+	EXPECT_EQ(sess_snap->rtx_dropped_superseded, 0u);
+	EXPECT_EQ(sess_snap->rtx_dropped_budget, 0u);
+	EXPECT_EQ(stream_snap->rtx_sent_packets, 1u);
+	EXPECT_EQ(stream_snap->rtx_dropped_miss, 1u);
+
+	// 2. Superseded by keyframe drop in ProcessNACK
+	LogSentVideoPacket(11);
+	SetNewestKeyframeByIndex(100, 300);
+	ReceiveNack({11});
+
+	sess_snap	= session->GetSessionWebRtcResilienceSnapshot();
+	stream_snap = stream->GetStreamWebRtcResilienceSnapshot();
+	EXPECT_EQ(sess_snap->rtx_sent_packets, 1u);
+	EXPECT_EQ(sess_snap->rtx_dropped_superseded, 1u);
+	EXPECT_EQ(stream_snap->rtx_dropped_superseded, 1u);
+
+	// 3. RTX budget exhaustion drop in SendRtxLocked
+	SetMediaRateBytesPerSecond(1000.0, 64 * 1024);
+	SetRtxTokens(0.0);
+	LogSentVideoPacket(200, false, 0, 200);
+	ReceiveNack({200});
+
+	sess_snap	= session->GetSessionWebRtcResilienceSnapshot();
+	stream_snap = stream->GetStreamWebRtcResilienceSnapshot();
+	EXPECT_EQ(sess_snap->rtx_sent_packets, 1u);
+	EXPECT_EQ(sess_snap->rtx_dropped_budget, 1u);
+	EXPECT_EQ(stream_snap->rtx_dropped_budget, 1u);
+
+	// 4. Capability-gated miss: in RED mode without RED-RTX (even if raw _rtx_enabled is true),
+	//    missing sent-log entries must NOT increment rtx_dropped_miss.
+	SetRedCapabilities(/*red=*/true, /*ulpfec=*/true, /*red_rtx=*/false);
+	ReceiveNack({888, 889});
+	sess_snap	= session->GetSessionWebRtcResilienceSnapshot();
+	stream_snap = stream->GetStreamWebRtcResilienceSnapshot();
+	EXPECT_EQ(sess_snap->rtx_dropped_miss, 1u);
+	EXPECT_EQ(stream_snap->rtx_dropped_miss, 1u);
+
+	// 5. Internally scheduled padding replays dropped by RTX budget must NOT increment rtx_dropped_budget.
+	SetRedCapabilities(/*red=*/true, /*ulpfec=*/true, /*red_rtx=*/true);
+	LogSentRedMediaPacket(300, 700);
+	LogSentFecPacket(305, 705);
+	LogSentRedMediaPacket(450, 850);
+	// Give just enough tokens for the single RED media repair (~80 B) but NOT for the two padding replays.
+	SetMediaRateBytesPerSecond(10.0, 64 * 1024);
+	SetRtxTokens(90.0);
+	wire->rtp_packets.clear();
+	ReceiveNack({300});
+	ASSERT_EQ(wire->rtp_packets.size(), 1u);  // repair sent; padding replays dropped by budget
+	sess_snap	= session->GetSessionWebRtcResilienceSnapshot();
+	stream_snap = stream->GetStreamWebRtcResilienceSnapshot();
+	EXPECT_EQ(sess_snap->rtx_sent_packets, 2u);
+	EXPECT_EQ(sess_snap->rtx_dropped_budget, 1u);  // unchanged!
+	EXPECT_EQ(stream_snap->rtx_dropped_budget, 1u);
+}
+
+TEST_F(RtcSessionTest, ResilienceMetricsTrackUlpfecSheddingQueueDropsAndAdaptivePlayout)
+{
+	auto v1	  = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 4000000);
+	auto r1	  = std::make_shared<RtcRendition>("r1", v1, nullptr);
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+
+	// 1. Adaptive playout delay gauge: absent when inactive, present when active and updates on raise
+	EXPECT_FALSE(session->GetSessionWebRtcResilienceSnapshot()->adaptive_playout_delay_min_ms.has_value());
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+	EnableAdaptivePlayoutDelay(50, 200);
+	auto snap = session->GetSessionWebRtcResilienceSnapshot();
+	ASSERT_TRUE(snap->adaptive_playout_delay_min_ms.has_value());
+	EXPECT_EQ(snap->adaptive_playout_delay_min_ms.value(), 50);
+
+	RecordRtcpRttMs(200);
+	for (int s = 0; s < 5; ++s)
+	{
+		now_ms += 1000;
+		TriggerAdaptivePlayoutNack();
+	}
+	snap = session->GetSessionWebRtcResilienceSnapshot();
+	ASSERT_TRUE(snap->adaptive_playout_delay_min_ms.has_value());
+	EXPECT_EQ(snap->adaptive_playout_delay_min_ms.value(), 280);
+
+	// 2. ULPFEC parity packets sent (enable RED+ULPFEC: also verifies adaptive playout becomes inactive!)
+	SetRedUlpfec(true, true);
+	EXPECT_FALSE(session->GetSessionWebRtcResilienceSnapshot()->adaptive_playout_delay_min_ms.has_value());
+
+	// Send one RED media packet (seq 10) followed by one RED-wrapped ULPFEC packet protecting seq 10
+	auto base_media	  = MakeVideoRtp(1, kVideoPayloadType, 10, true);
+	uint8_t dummy[16] = {1, 2, 3, 4};
+	base_media->SetPayload(dummy, sizeof(dummy));
+	auto red_media = std::make_shared<RedRtpPacket>(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE), *base_media);
+	red_media->SetSequenceNumber(10);
+	red_media->PackageAsRtp();
+	ProcessOutgoingRtp(red_media);
+
+	auto fec_pkt = std::make_shared<RedRtpPacket>(
+		static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE),
+		static_cast<uint8_t>(FixedRtcPayloadType::ULPFEC_PAYLOAD_TYPE),
+		*base_media);
+	fec_pkt->SetUlpfec(true, kVideoPayloadType);
+	fec_pkt->SetSequenceNumber(11);
+	uint8_t fec_body[16] = {};
+	ByteWriter<uint16_t>::WriteBigEndian(&fec_body[2], 10);
+	fec_body[12] = 0x80;  // mask bit 0 -> protects origin seq 10
+	fec_pkt->SetPayload(fec_body, sizeof(fec_body));
+	fec_pkt->PackageAsRtp();
+	ProcessOutgoingRtp(fec_pkt);
+
+	EXPECT_EQ(session->GetSessionWebRtcResilienceSnapshot()->ulpfec_sent_packets, 1u);
+	EXPECT_EQ(stream->GetStreamWebRtcResilienceSnapshot()->ulpfec_sent_packets, 1u);
+
+	// 3. Video shedding increments shed_video_frames counter on both session & stream
+	SetRedUlpfec(false, false);
+	EnableVideoShedding(true);
+	SetAutoAbr(false);
+	auto bwe = RtcBandwidthEstimator::Create(session);
+	bwe->SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+	AttachBandwidthEstimator(bwe);
+	SetBurstAndMediaRate(64 * 1024, 500000.0);
+
+	auto kf = MakeVideoRtp(1, kVideoPayloadType, 20, true);
+	kf->SetTimestamp(9000);
+	kf->SetPayload(dummy, sizeof(dummy));
+	ProcessOutgoingRtp(kf);
+	ASSERT_TRUE(HasSentKeyframe());
+
+	// Feed TWCC showing queue growing past 200 ms and narrow link capacity (< 4 Mbps)
+	uint16_t wide_seq = 1;
+	uint8_t fb_seq	  = 0;
+	for (int f = 0; f < 14; ++f)
+	{
+		const uint16_t base = wide_seq;
+		for (int p = 0; p < 5; ++p)
+		{
+			auto pkt = std::make_shared<RtpPacket>();
+			pkt->SetTrackId(1);
+			pkt->SetVideoPacket(true);
+			pkt->SetPayloadType(kVideoPayloadType);
+			pkt->SetTimestamp(static_cast<uint32_t>(18000 + f * 3000));
+			std::vector<uint8_t> buf(1000, 0x55);
+			pkt->SetPayload(buf.data(), buf.size());
+			bwe->OnRtpSent(wide_seq++, pkt, false);
+		}
+		const int64_t arrival_ms = 64000 + f * 75;
+		const int32_t ref_24	 = static_cast<int32_t>(arrival_ms / 64);
+		int64_t prev_ticks		 = static_cast<int64_t>(ref_24) * 64 * 4;
+		auto writer				 = std::make_shared<TransportCc>();
+		writer->SetSenderSsrc(1);
+		writer->SetMediaSsrc(1000);
+		writer->SetBaseSequenceNumber(base);
+		writer->SetReferenceTime(ref_24);
+		writer->SetFeedbackPacketCount(fb_seq++);
+		for (int p = 0; p < 5; ++p)
+		{
+			const int64_t target_ticks = (arrival_ms + p * 5) * 4;
+			const int32_t delta		   = static_cast<int32_t>(target_ticks - prev_ticks);
+			prev_ticks				   = target_ticks;
+			const uint8_t dsize		   = (delta >= 0 && delta <= 255) ? 1 : 2;
+			ASSERT_TRUE(writer->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(
+				static_cast<uint16_t>(base + p), true, dsize, delta)));
+		}
+		RtcpPacket built;
+		ASSERT_TRUE(built.Build(writer));
+		auto raw = built.GetData();
+		ASSERT_NE(raw, nullptr);
+		RtcpPacket rtcp;
+		size_t block_size = 0;
+		ASSERT_TRUE(rtcp.Parse(raw->GetDataAs<uint8_t>(), raw->GetLength(), block_size));
+		auto parsed = std::make_shared<TransportCc>();
+		ASSERT_TRUE(parsed->Parse(rtcp));
+		bwe->OnTransportCc(parsed);
+		now_ms += 50;
+	}
+
+	auto delta1 = MakeVideoRtp(1, kVideoPayloadType, 21, false);
+	delta1->SetTimestamp(93000);
+	delta1->SetPayload(dummy, sizeof(dummy));
+	ProcessOutgoingRtp(delta1);
+
+	auto delta2 = MakeVideoRtp(1, kVideoPayloadType, 22, false);
+	delta2->SetTimestamp(96000);
+	delta2->SetPayload(dummy, sizeof(dummy));
+	ProcessOutgoingRtp(delta2);
+
+	EXPECT_TRUE(IsShedding());
+	EXPECT_EQ(session->GetSessionWebRtcResilienceSnapshot()->shed_video_frames, 2u);
+	EXPECT_EQ(stream->GetStreamWebRtcResilienceSnapshot()->shed_video_frames, 2u);
+
+	// 4. Send-queue overflow increments send_queue_dropped_packets on both session & stream
+	OpenSendQueueWithoutThread();
+	const size_t cap = HardDropQueueCap();
+	for (size_t i = 0; i < cap + 3; ++i)
+	{
+		session->SendOutgoingData(std::make_any<std::shared_ptr<RtpPacket>>(kf));
+	}
+	EXPECT_EQ(session->GetSessionWebRtcResilienceSnapshot()->send_queue_dropped_packets, 3u);
+	EXPECT_EQ(stream->GetStreamWebRtcResilienceSnapshot()->send_queue_dropped_packets, 3u);
+}
+
+TEST_F(RtcSessionTest, WhepPostUrlRenditionSelectsInitialRungAndSupportsRawAndRedFallback)
+{
+	ASSERT_TRUE(SDPRegexPattern::GetInstance()->Compile());
+
+	// 1. Parse WHEP POST URL with ?direction=whep&rendition=720p
+	auto whep_url = ov::Url::Parse("http://example.com:3333/app/stream/master?direction=whep&rendition=720p&transport=udp");
+	ASSERT_NE(whep_url, nullptr);
+	auto final_url = ov::Url::Parse(whep_url->ToUrlString(true));
+	ASSERT_NE(final_url, nullptr);
+	EXPECT_EQ(final_url->GetQueryValue("direction"), "whep");
+	EXPECT_EQ(final_url->File(), "master");
+	EXPECT_EQ(final_url->GetQueryValue("rendition"), "720p");
+
+	// Build a two-rung H264 + Opus playlist (1080p first, 720p second) with Auto ABR enabled
+	auto v_1080 = MakeTrack(10, cmn::MediaType::Video, cmn::MediaCodecId::H264, 5000000);
+	auto v_720	= MakeTrack(20, cmn::MediaType::Video, cmn::MediaCodecId::H264, 2000000);
+	auto a_opus = MakeTrack(30, cmn::MediaType::Audio, cmn::MediaCodecId::Opus, 128000);
+
+	auto r_1080 = std::make_shared<RtcRendition>("1080p", v_1080, a_opus);
+	auto r_720	= std::make_shared<RtcRendition>("720p", v_720, a_opus);
+
+	auto playlist = std::make_shared<RtcPlaylist>("master", "master", cmn::MediaCodecId::H264, cmn::MediaCodecId::Opus);
+	playlist->SetWebRtcAutoAbr(true);
+	playlist->AddRendition(r_1080);
+	playlist->AddRendition(r_720);
+
+	const ov::String stream_sdp_str =
+		"v=0\r\n"
+		"o=OvenMediaEngine 100 2 IN IP4 127.0.0.1\r\n"
+		"s=-\r\n"
+		"t=0 0\r\n"
+		"a=group:BUNDLE v0 a0\r\n"
+		"a=msid-semantic:WMS streammsid\r\n"
+		"a=fingerprint:sha-256 AA:BB:CC:DD\r\n"
+		"a=ice-ufrag:sufr\r\n"
+		"a=ice-pwd:spwdspwdspwdspwdspwdspwd\r\n"
+		"m=video 9 UDP/TLS/RTP/SAVPF 98 99 120 121 122\r\n"
+		"c=IN IP4 0.0.0.0\r\n"
+		"a=sendonly\r\n"
+		"a=mid:v0\r\n"
+		"a=setup:actpass\r\n"
+		"a=rtcp-mux\r\n"
+		"a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+		"a=rtpmap:98 H264/90000\r\n"
+		"a=fmtp:98 packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1\r\n"
+		"a=rtcp-fb:98 transport-cc\r\n"
+		"a=rtcp-fb:98 nack\r\n"
+		"a=rtpmap:99 rtx/90000\r\n"
+		"a=fmtp:99 apt=98\r\n"
+		"a=rtpmap:120 red/90000\r\n"
+		"a=rtpmap:121 rtx/90000\r\n"
+		"a=fmtp:121 apt=120\r\n"
+		"a=rtpmap:122 ulpfec/90000\r\n"
+		"a=ssrc-group:FID 1111 2222\r\n"
+		"a=ssrc:1111 cname:scname\r\n"
+		"a=ssrc:2222 cname:scname\r\n"
+		"m=audio 9 UDP/TLS/RTP/SAVPF 110\r\n"
+		"c=IN IP4 0.0.0.0\r\n"
+		"a=sendonly\r\n"
+		"a=mid:a0\r\n"
+		"a=setup:actpass\r\n"
+		"a=rtcp-mux\r\n"
+		"a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+		"a=rtpmap:110 OPUS/48000/2\r\n"
+		"a=fmtp:110 sprop-stereo=1;stereo=1;minptime=10;useinbandfec=1\r\n"
+		"a=rtcp-fb:110 transport-cc\r\n"
+		"a=ssrc:3333 cname:scname\r\n";
+
+	// WHEP client without RED/ULPFEC -> must fall back to raw RTP fan-out (`NeedsRawRtpFanout == true`)
+	const ov::String offer_no_fec_str =
+		"v=0\r\n"
+		"o=- 1 2 IN IP4 127.0.0.1\r\n"
+		"s=-\r\n"
+		"t=0 0\r\n"
+		"a=group:BUNDLE 0 1\r\n"
+		"m=video 9 UDP/TLS/RTP/SAVPF 106 107\r\n"
+		"c=IN IP4 0.0.0.0\r\n"
+		"a=ice-ufrag:pufr\r\n"
+		"a=ice-pwd:ppwdppwdppwdppwdppwdppwd\r\n"
+		"a=fingerprint:sha-256 11:22:33:44\r\n"
+		"a=setup:actpass\r\n"
+		"a=mid:0\r\n"
+		"a=recvonly\r\n"
+		"a=rtcp-mux\r\n"
+		"a=extmap:7 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+		"a=rtpmap:106 H264/90000\r\n"
+		"a=fmtp:106 packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1\r\n"
+		"a=rtcp-fb:106 transport-cc\r\n"
+		"a=rtcp-fb:106 nack\r\n"
+		"a=rtpmap:107 rtx/90000\r\n"
+		"a=fmtp:107 apt=106\r\n"
+		"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+		"c=IN IP4 0.0.0.0\r\n"
+		"a=ice-ufrag:pufr\r\n"
+		"a=ice-pwd:ppwdppwdppwdppwdppwdppwd\r\n"
+		"a=fingerprint:sha-256 11:22:33:44\r\n"
+		"a=setup:actpass\r\n"
+		"a=mid:1\r\n"
+		"a=recvonly\r\n"
+		"a=rtcp-mux\r\n"
+		"a=extmap:7 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+		"a=rtpmap:111 opus/48000/2\r\n"
+		"a=rtcp-fb:111 transport-cc\r\n";
+
+	auto stream_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
+	ASSERT_TRUE(stream_sdp->FromString(stream_sdp_str));
+	auto offer_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
+	ASSERT_TRUE(offer_sdp->FromString(offer_no_fec_str));
+
+	std::vector<IceCandidate> candidates;
+	candidates.emplace_back(IceCandidate("UDP", ov::SocketAddress::CreateAndGetFirst("192.0.2.10", 10000)));
+	auto neg = WhepNegotiator::Negotiate(stream_sdp, offer_sdp, "lufr", "lpwdlpwdlpwdlpwdlpwdlpwd", candidates, 777);
+	ASSERT_TRUE(neg.IsSucceeded()) << neg.error_message.CStr();
+
+	auto wire		  = std::make_shared<RecordingNode>();
+	auto whep_session = SetupWhepSessionForTest(neg.local_sdp, neg.peer_sdp, neg.rewrite_rule, final_url->GetQueryValue("rendition"), playlist, wire);
+	EXPECT_FALSE(whep_session->IsRedEnabled());
+	EXPECT_FALSE(whep_session->IsUlpfecEnabled());
+	EXPECT_FALSE(whep_session->IsRedRtxEnabled());
+	EXPECT_EQ(SessionCurrentRendition(whep_session)->GetName(), "720p");
+	EXPECT_FALSE(SessionAutoAbr(whep_session));
+	EXPECT_TRUE(stream->IsTrackDemanded(20));
+	EXPECT_FALSE(stream->IsTrackDemanded(10));
+	EXPECT_TRUE(stream->NeedsRawRtpFanout(20));
+
+	uint8_t body[8] = {0x65, 0x01, 0x02, 0x03};
+	auto pkt_1080	= MakeVideoRtp(10, static_cast<uint8_t>(FixedRtcPayloadType::H264_PAYLOAD_TYPE), 1, true);
+	pkt_1080->SetPayload(body, sizeof(body));
+	SessionProcessOutgoingRtp(whep_session, pkt_1080);
+	EXPECT_EQ(wire->rtp_packets.size(), 0u);
+
+	auto pkt_720 = MakeVideoRtp(20, static_cast<uint8_t>(FixedRtcPayloadType::H264_PAYLOAD_TYPE), 1, true);
+	pkt_720->SetPayload(body, sizeof(body));
+	SessionProcessOutgoingRtp(whep_session, pkt_720);
+	ASSERT_EQ(wire->rtp_packets.size(), 1u);
+	RtpPacket out_pkt(wire->rtp_packets.back());
+	EXPECT_EQ(out_pkt.PayloadType(), 106);
+
+	whep_session->Stop();
+
+	// 2. WHEP client WITH RED + ULPFEC + RED-RTX -> negotiates RED/ULPFEC/RED-RTX and needs NO raw RTP fan-out!
+	ov::String offer_with_fec_str = offer_no_fec_str.Replace(
+		"m=video 9 UDP/TLS/RTP/SAVPF 106 107\r\n",
+		"m=video 9 UDP/TLS/RTP/SAVPF 106 107 116 117 118\r\n");
+	offer_with_fec_str = offer_with_fec_str.Replace(
+		"a=fmtp:107 apt=106\r\n",
+		"a=fmtp:107 apt=106\r\n"
+		"a=rtpmap:116 red/90000\r\n"
+		"a=rtpmap:117 rtx/90000\r\n"
+		"a=fmtp:117 apt=116\r\n"
+		"a=rtpmap:118 ulpfec/90000\r\n");
+	auto offer_fec_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
+	ASSERT_TRUE(offer_fec_sdp->FromString(offer_with_fec_str));
+
+	auto neg_fec = WhepNegotiator::Negotiate(stream_sdp, offer_fec_sdp, "lufr", "lpwdlpwdlpwdlpwdlpwdlpwd", candidates, 778);
+	ASSERT_TRUE(neg_fec.IsSucceeded()) << neg_fec.error_message.CStr();
+
+	auto wire_fec		  = std::make_shared<RecordingNode>();
+	auto whep_fec_session = SetupWhepSessionForTest(neg_fec.local_sdp, neg_fec.peer_sdp, neg_fec.rewrite_rule, "720p", playlist, wire_fec);
+	EXPECT_TRUE(whep_fec_session->IsRedEnabled());
+	EXPECT_TRUE(whep_fec_session->IsUlpfecEnabled());
+	EXPECT_TRUE(whep_fec_session->IsRedRtxEnabled());
+	EXPECT_FALSE(stream->NeedsRawRtpFanout(20));
+
+	auto red_720 = std::make_shared<RedRtpPacket>(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE), *pkt_720);
+	red_720->PackageAsRtp();
+	SessionProcessOutgoingRtp(whep_fec_session, red_720);
+	ASSERT_EQ(wire_fec->rtp_packets.size(), 1u);
+	RtpPacket out_red(wire_fec->rtp_packets.back());
+	EXPECT_EQ(out_red.PayloadType(), 116);
+	EXPECT_EQ(out_red.Payload()[0], 106);
+
+	whep_fec_session->Stop();
 }

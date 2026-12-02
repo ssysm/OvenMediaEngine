@@ -10,6 +10,7 @@
 
 #include <base/ovlibrary/ovlibrary.h>
 #include <base/ovlibrary/tsa/mutex.h>
+#include <monitoring/openmetrics/webrtc_resilience_metrics.h>
 
 #include "base/common_types.h"
 #include "base/info/session.h"
@@ -92,6 +93,11 @@ namespace pub
 		virtual std::vector<EgressLatencySummary> GetSessionEgressLatencySnapshot() const
 		{
 			return {};
+		}
+
+		virtual std::optional<mon::openmetrics::WebRtcResilienceSnapshot> GetSessionWebRtcResilienceSnapshot() const
+		{
+			return std::nullopt;
 		}
 
 	protected:

@@ -9,6 +9,8 @@
 
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension.h>
 
+#include <cctype>
+
 #include "rtc_private.h"
 
 namespace
@@ -50,12 +52,14 @@ namespace
 		return nullptr;
 	}
 
-	// The primary (non-RTX) payload of a media description for a codec
-	std::shared_ptr<const PayloadAttr> FindPayloadByCodec(const MediaDescription &media_desc, PayloadAttr::SupportCodec codec)
+	// The primary (non-RTX) payload of a media description for a codec (and optional clock rate)
+	std::shared_ptr<const PayloadAttr> FindPayloadByCodec(const MediaDescription &media_desc,
+														  PayloadAttr::SupportCodec codec,
+														  uint32_t clock_rate = 0)
 	{
 		for (const auto &payload : media_desc.GetPayloadList())
 		{
-			if (payload->GetCodec() == codec)
+			if (payload->GetCodec() == codec && (clock_rate == 0 || payload->GetCodecRate() == clock_rate))
 			{
 				return payload;
 			}
@@ -63,8 +67,47 @@ namespace
 		return nullptr;
 	}
 
-	// The RTX payload whose apt= is `primary_payload_type`
-	std::shared_ptr<const PayloadAttr> FindRtxPayload(const MediaDescription &media_desc, uint8_t primary_payload_type)
+	// Finds a payload by case-insensitive codec name (e.g. "ulpfec"), optionally checking clock rate
+	std::shared_ptr<const PayloadAttr> FindPayloadByName(const MediaDescription &media_desc,
+														 const char *lower_name,
+														 uint32_t clock_rate = 0)
+	{
+		for (const auto &payload : media_desc.GetPayloadList())
+		{
+			if (payload->GetCodecStr().LowerCaseString() == lower_name &&
+				(clock_rate == 0 || payload->GetCodecRate() == clock_rate))
+			{
+				return payload;
+			}
+		}
+		return nullptr;
+	}
+
+	std::optional<uint8_t> ParseAptValue(const ov::String &value)
+	{
+		if (value.IsEmpty())
+		{
+			return std::nullopt;
+		}
+		for (size_t i = 0; i < value.GetLength(); i++)
+		{
+			if (std::isdigit(static_cast<unsigned char>(value[i])) == 0)
+			{
+				return std::nullopt;
+			}
+		}
+		const int32_t apt = ov::Converter::ToInt32(value.CStr());
+		if (apt < 0 || apt > 127)
+		{
+			return std::nullopt;
+		}
+		return static_cast<uint8_t>(apt);
+	}
+
+	// The RTX payload whose apt= is `primary_payload_type` and whose clock rate matches `expected_clock_rate`
+	std::shared_ptr<const PayloadAttr> FindRtxPayload(const MediaDescription &media_desc,
+													  uint8_t primary_payload_type,
+													  uint32_t expected_clock_rate)
 	{
 		for (const auto &payload : media_desc.GetPayloadList())
 		{
@@ -72,12 +115,20 @@ namespace
 			{
 				continue;
 			}
+			if (expected_clock_rate != 0 && payload->GetCodecRate() != expected_clock_rate)
+			{
+				continue;
+			}
 
 			auto params = WhepNegotiator::ParseFmtp(payload->GetFmtp());
 			auto apt	= params.find("apt");
-			if (apt != params.end() && ov::Converter::ToInt32(apt->second.CStr()) == primary_payload_type)
+			if (apt != params.end())
 			{
-				return payload;
+				auto parsed = ParseAptValue(apt->second);
+				if (parsed.has_value() && parsed.value() == primary_payload_type)
+				{
+					return payload;
+				}
 			}
 		}
 		return nullptr;
@@ -90,15 +141,64 @@ namespace
 		return tokens.empty() ? ov::String() : tokens[0];
 	}
 
-	std::optional<uint8_t> FindExtmapId(const MediaDescription &media_desc, const ov::String &uri)
+	bool CanPeerReceiveExtmap(MediaDescription::Direction direction)
 	{
-		for (const auto &[id, attribute] : media_desc.GetExtmap())
+		return direction != MediaDescription::Direction::SendOnly &&
+			   direction != MediaDescription::Direction::Inactive;
+	}
+
+	struct MatchedExtmap
+	{
+		uint8_t id									 = 0;
+		MediaDescription::Direction answer_direction = MediaDescription::Direction::Unknown;
+	};
+
+	std::optional<MatchedExtmap> FindExtmap(const SessionDescription &offer_sdp,
+											const MediaDescription &offer_media_desc,
+											const ov::String &uri)
+	{
+		const auto media_extmap = offer_media_desc.GetExtmap();
+		for (const auto &[id, attribute] : media_extmap)
 		{
 			if (ExtmapUri(attribute) == uri)
 			{
-				return id;
+				if (CanPeerReceiveExtmap(offer_media_desc.GetEffectiveExtmapDirection(id)) == false)
+				{
+					return std::nullopt;
+				}
+				const auto explicit_dir = offer_media_desc.GetExtmapDirection(id);
+				const auto answer_dir	= (explicit_dir == MediaDescription::Direction::RecvOnly)
+											  ? MediaDescription::Direction::SendOnly
+											  : MediaDescription::Direction::Unknown;
+				return MatchedExtmap{id, answer_dir};
 			}
 		}
+
+		// RFC 8285 section 5: session-level extmap applies when no media-level extmap is present
+		if (media_extmap.empty())
+		{
+			for (const auto &[id, attribute] : offer_sdp.GetExtmap())
+			{
+				if (ExtmapUri(attribute) == uri)
+				{
+					const auto explicit_dir = offer_sdp.GetExtmapDirection(id);
+					auto effective_dir		= explicit_dir;
+					if (effective_dir == MediaDescription::Direction::Unknown)
+					{
+						effective_dir = offer_media_desc.GetDirection();
+					}
+					if (CanPeerReceiveExtmap(effective_dir) == false)
+					{
+						return std::nullopt;
+					}
+					const auto answer_dir = (explicit_dir == MediaDescription::Direction::RecvOnly)
+												? MediaDescription::Direction::SendOnly
+												: MediaDescription::Direction::Unknown;
+					return MatchedExtmap{id, answer_dir};
+				}
+			}
+		}
+
 		return std::nullopt;
 	}
 
@@ -352,11 +452,20 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 		// RTX, when both the stream and the player have it for the codec
 		std::shared_ptr<const PayloadAttr> local_rtx_payload;
 		std::shared_ptr<const PayloadAttr> offer_rtx_payload;
+		// RED + ULPFEC (+ optional RED-RTX), when the stream enables <Ulpfec> and the player offers both
+		std::shared_ptr<const PayloadAttr> local_red_payload;
+		std::shared_ptr<const PayloadAttr> offer_red_payload;
+		std::shared_ptr<const PayloadAttr> local_ulpfec_payload;
+		std::shared_ptr<const PayloadAttr> offer_ulpfec_payload;
+		std::shared_ptr<const PayloadAttr> local_red_rtx_payload;
+		std::shared_ptr<const PayloadAttr> offer_red_rtx_payload;
+
 		if (is_video)
 		{
-			local_rtx_payload = FindRtxPayload(*stream_media_desc, local_payload->GetId());
-			offer_rtx_payload = FindRtxPayload(*offer_media_desc, offer_payload->GetId());
-			if (local_rtx_payload == nullptr || offer_rtx_payload == nullptr)
+			local_rtx_payload = FindRtxPayload(*stream_media_desc, local_payload->GetId(), local_payload->GetCodecRate());
+			offer_rtx_payload = FindRtxPayload(*offer_media_desc, offer_payload->GetId(), offer_payload->GetCodecRate());
+			if (local_rtx_payload == nullptr || offer_rtx_payload == nullptr ||
+				local_rtx_payload->GetCodecRate() != offer_rtx_payload->GetCodecRate())
 			{
 				local_rtx_payload = nullptr;
 				offer_rtx_payload = nullptr;
@@ -364,6 +473,44 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 			else
 			{
 				rewrite_rule->SetPayloadType(local_rtx_payload->GetId(), offer_rtx_payload->GetId());
+			}
+
+			local_red_payload	 = FindPayloadByCodec(*stream_media_desc, PayloadAttr::SupportCodec::RED, 90000);
+			local_ulpfec_payload = FindPayloadByName(*stream_media_desc, "ulpfec", 90000);
+			offer_red_payload	 = FindPayloadByCodec(*offer_media_desc, PayloadAttr::SupportCodec::RED, 90000);
+			offer_ulpfec_payload = FindPayloadByName(*offer_media_desc, "ulpfec", 90000);
+
+			if (local_red_payload != nullptr && local_ulpfec_payload != nullptr &&
+				offer_red_payload != nullptr && offer_ulpfec_payload != nullptr)
+			{
+				rewrite_rule->SetPayloadType(local_red_payload->GetId(), offer_red_payload->GetId());
+				rewrite_rule->SetPayloadType(local_ulpfec_payload->GetId(), offer_ulpfec_payload->GetId());
+
+				local_red_rtx_payload = FindRtxPayload(*stream_media_desc, local_red_payload->GetId(), local_red_payload->GetCodecRate());
+				offer_red_rtx_payload = FindRtxPayload(*offer_media_desc, offer_red_payload->GetId(), offer_red_payload->GetCodecRate());
+				if (local_red_rtx_payload == nullptr || offer_red_rtx_payload == nullptr ||
+					local_red_rtx_payload->GetCodecRate() != offer_red_rtx_payload->GetCodecRate())
+				{
+					local_red_rtx_payload = nullptr;
+					offer_red_rtx_payload = nullptr;
+				}
+				else
+				{
+					rewrite_rule->SetPayloadType(local_red_rtx_payload->GetId(), offer_red_rtx_payload->GetId());
+				}
+
+				rewrite_rule->SetRedPayloadTypes(
+					local_red_payload->GetId(),
+					(local_red_rtx_payload != nullptr) ? std::optional<uint8_t>(local_red_rtx_payload->GetId()) : std::nullopt,
+					local_ulpfec_payload->GetId(),
+					local_payload->GetId());
+			}
+			else
+			{
+				local_red_payload	 = nullptr;
+				offer_red_payload	 = nullptr;
+				local_ulpfec_payload = nullptr;
+				offer_ulpfec_payload = nullptr;
 			}
 		}
 
@@ -385,7 +532,8 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 		answer_media_desc->SetMsid(stream_sdp->GetMsidToken(), ov::Random::GenerateString(36));
 		answer_media_desc->SetCname(stream_media_desc->GetCname().value_or(""));
 		answer_media_desc->SetSsrc(stream_media_desc->GetSsrc().value_or(0));
-		if (local_rtx_payload != nullptr && stream_media_desc->GetRtxSsrc().has_value())
+		if ((local_rtx_payload != nullptr || local_red_rtx_payload != nullptr) &&
+			stream_media_desc->GetRtxSsrc().has_value())
 		{
 			answer_media_desc->SetRtxSsrc(stream_media_desc->GetRtxSsrc().value());
 		}
@@ -415,8 +563,56 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 
 		auto peer_payload = CopyRtpmap(*local_payload, local_payload->GetId());
 
+		// Header extensions OME writes (transport-wide-cc, abs-send-time, playout-delay), under the player's ids
+		const bool offer_has_transport_cc_fb =
+			(local_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc) &&
+			 offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc)) ||
+			(local_red_payload != nullptr && offer_red_payload != nullptr &&
+			 (local_red_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc) ||
+			  local_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc)) &&
+			 offer_red_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc));
+
+		bool negotiated_transport_cc_ext = false;
+		for (const auto &[local_id, attribute] : stream_media_desc->GetExtmap())
+		{
+			auto uri = ExtmapUri(attribute);
+			if (uri == RTP_HEADER_EXTENSION_TRANSPORT_CC_ATTRIBUTE && offer_has_transport_cc_fb == false)
+			{
+				// Without negotiated transport-cc feedback on the selected codec or RED payload,
+				// do not negotiate or forward transport-wide-cc header extensions.
+				continue;
+			}
+
+			auto matched = FindExtmap(*offer_sdp, *offer_media_desc, uri);
+
+			// OME writes one-byte headers, which can only carry ids 1-14
+			if (matched.has_value() == false || matched->id < 1 || matched->id > ONE_BYTE_HEADER_MAX_ID)
+			{
+				continue;
+			}
+
+			const auto peer_extmap_dir = (matched->answer_direction == MediaDescription::Direction::SendOnly)
+											 ? MediaDescription::Direction::RecvOnly
+											 : MediaDescription::Direction::Unknown;
+			rewrite_rule->SetExtensionId(is_video, local_id, matched->id);
+			answer_media_desc->AddExtmap(matched->id, uri, matched->answer_direction);
+			peer_media_desc->AddExtmap(local_id, uri, peer_extmap_dir);
+
+			if (uri == RTP_HEADER_EXTENSION_TRANSPORT_CC_ATTRIBUTE)
+			{
+				negotiated_transport_cc_ext = true;
+			}
+		}
+
 		for (const auto rtcp_fb_type : NEGOTIABLE_RTCP_FB_TYPES)
 		{
+			if (rtcp_fb_type == PayloadAttr::RtcpFbType::TransportCc && negotiated_transport_cc_ext == false)
+			{
+				// Without a negotiated one-byte transport-wide-cc extension ID, OME cannot stamp TWCC
+				// sequence numbers on the wire, so do not advertise transport-cc feedback.
+				continue;
+			}
+
 			if (local_payload->IsRtcpFbEnabled(rtcp_fb_type) && offer_payload->IsRtcpFbEnabled(rtcp_fb_type))
 			{
 				answer_payload->EnableRtcpFb(rtcp_fb_type, true);
@@ -438,21 +634,46 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 			peer_media_desc->AddPayload(peer_rtx_payload);
 		}
 
-		// Header extensions OME writes, under the player's ids
-		for (const auto &[local_id, attribute] : stream_media_desc->GetExtmap())
+		if (local_red_payload != nullptr && local_ulpfec_payload != nullptr)
 		{
-			auto uri	   = ExtmapUri(attribute);
-			auto remote_id = FindExtmapId(*offer_media_desc, uri);
+			auto answer_red_payload = CopyRtpmap(*local_red_payload, offer_red_payload->GetId());
+			auto peer_red_payload	= CopyRtpmap(*local_red_payload, local_red_payload->GetId());
 
-			// OME writes one-byte headers, which can only carry ids 1-14
-			if (remote_id.has_value() == false || remote_id.value() < 1 || remote_id.value() > ONE_BYTE_HEADER_MAX_ID)
+			for (const auto rtcp_fb_type : NEGOTIABLE_RTCP_FB_TYPES)
 			{
-				continue;
+				if (rtcp_fb_type == PayloadAttr::RtcpFbType::TransportCc && negotiated_transport_cc_ext == false)
+				{
+					continue;
+				}
+
+				const bool local_supports_fb = local_red_payload->IsRtcpFbEnabled(rtcp_fb_type) ||
+											   local_payload->IsRtcpFbEnabled(rtcp_fb_type);
+				if (local_supports_fb && offer_red_payload->IsRtcpFbEnabled(rtcp_fb_type))
+				{
+					answer_red_payload->EnableRtcpFb(rtcp_fb_type, true);
+					peer_red_payload->EnableRtcpFb(rtcp_fb_type, true);
+				}
 			}
 
-			rewrite_rule->SetExtensionId(is_video, local_id, remote_id.value());
-			answer_media_desc->AddExtmap(remote_id.value(), uri);
-			peer_media_desc->AddExtmap(local_id, uri);
+			answer_media_desc->AddPayload(answer_red_payload);
+			peer_media_desc->AddPayload(peer_red_payload);
+
+			if (local_red_rtx_payload != nullptr)
+			{
+				auto answer_red_rtx_payload = CopyRtpmap(*local_red_rtx_payload, offer_red_rtx_payload->GetId());
+				answer_red_rtx_payload->SetFmtp(ov::String::FormatString("apt=%d", offer_red_payload->GetId()));
+				answer_media_desc->AddPayload(answer_red_rtx_payload);
+
+				auto peer_red_rtx_payload = CopyRtpmap(*local_red_rtx_payload, local_red_rtx_payload->GetId());
+				peer_red_rtx_payload->SetFmtp(ov::String::FormatString("apt=%d", local_red_payload->GetId()));
+				peer_media_desc->AddPayload(peer_red_rtx_payload);
+			}
+
+			auto answer_ulpfec_payload = CopyRtpmap(*local_ulpfec_payload, offer_ulpfec_payload->GetId());
+			answer_media_desc->AddPayload(answer_ulpfec_payload);
+
+			auto peer_ulpfec_payload = CopyRtpmap(*local_ulpfec_payload, local_ulpfec_payload->GetId());
+			peer_media_desc->AddPayload(peer_ulpfec_payload);
 		}
 
 		for (const auto &ice_candidate : ice_candidates)
@@ -466,10 +687,12 @@ WhepNegotiator::Result WhepNegotiator::Negotiate(const std::shared_ptr<const Ses
 		answer_sdp->AddMedia(answer_media_desc);
 		(is_video ? peer_video_desc : peer_audio_desc) = peer_media_desc;
 
-		logti("WHEP: m= section (mid: %s) negotiated %s/%u (pt %u -> %u)%s",
+		logti("WHEP: m= section (mid: %s) negotiated %s/%u (pt %u -> %u)%s%s%s",
 			  mid.CStr(), local_payload->GetCodecStr().CStr(), local_payload->GetCodecRate(),
 			  local_payload->GetId(), offer_payload->GetId(),
-			  (local_rtx_payload != nullptr) ? " with RTX" : "");
+			  (local_rtx_payload != nullptr) ? " with RTX" : "",
+			  (local_red_payload != nullptr) ? " + RED/ULPFEC" : "",
+			  (local_red_rtx_payload != nullptr) ? " + RED-RTX" : "");
 	}
 
 	if (peer_video_desc == nullptr && peer_audio_desc == nullptr)

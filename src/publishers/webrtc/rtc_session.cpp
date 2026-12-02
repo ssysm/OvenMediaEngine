@@ -243,13 +243,15 @@ bool RtcSession::Start()
 			return false;
 		}
 
-		bool media_transport_cc_enabled = peer_media_desc->GetExtmapItem(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID).IsEmpty() == false;
-		media_transport_cc_enabled = media_transport_cc_enabled || first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc);
-
-		bool media_remb_enabled = first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb);
+		const bool has_twcc_extmap		= peer_media_desc->GetExtmapItem(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID).IsEmpty() == false;
+		bool media_transport_cc_enabled = false;
+		bool media_remb_enabled			= first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb);
 
 		if (peer_media_desc->GetMediaType() == MediaDescription::MediaType::Audio)
 		{
+			media_transport_cc_enabled = has_twcc_extmap &&
+										 first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc);
+
 			AudioSlot slot;
 			slot.mid				  = offer_media_desc->GetMid().value_or("");
 			slot.ssrc				  = offer_media_desc->GetSsrc().value_or(0);
@@ -284,8 +286,16 @@ bool RtcSession::Start()
 			_rtp_rtcp->AddRtpSender(_video_payload_type, _video_ssrc, first_payload->GetCodecRate(), offer_media_desc->GetCname().value_or(""));
 
 			NegotiateVideoCapabilities(*peer_media_desc);
+			media_transport_cc_enabled = _video_transport_cc_enabled;
 
-			_video_transport_cc_enabled = media_transport_cc_enabled;
+			if (_red_enabled)
+			{
+				auto red_payload = peer_media_desc->GetPayload(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE));
+				if (red_payload != nullptr && red_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb))
+				{
+					media_remb_enabled = true;
+				}
+			}
 
 			auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream());
 			// <PlayoutDelay><Adaptive>: this session sets its own delay (see UpdateAdaptivePlayoutDelay).
@@ -414,10 +424,13 @@ bool RtcSession::Start()
 
 void RtcSession::NegotiateVideoCapabilities(const MediaDescription &peer_media_desc)
 {
-	_red_enabled	 = false;
-	_ulpfec_enabled	 = false;
-	_rtx_enabled	 = false;
-	_red_rtx_enabled = false;
+	_red_enabled				= false;
+	_ulpfec_enabled				= false;
+	_rtx_enabled				= false;
+	_red_rtx_enabled			= false;
+	_video_transport_cc_enabled = false;
+
+	auto video_payload = (_video_payload_type != 0) ? peer_media_desc.GetPayload(_video_payload_type) : nullptr;
 
 	const auto red_pt = static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE);
 	auto red_payload  = peer_media_desc.GetPayload(red_pt);
@@ -433,15 +446,30 @@ void RtcSession::NegotiateVideoCapabilities(const MediaDescription &peer_media_d
 		_ulpfec_enabled = true;
 	}
 
+	// TWCC requires BOTH the transport-wide-cc header extension AND transport-cc RTCP feedback
+	// on the selected codec payload (or on the RED payload when RED is negotiated).
+	const bool has_twcc_extmap = peer_media_desc.GetExtmapItem(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID).IsEmpty() == false;
+	const bool has_twcc_fb	   = (video_payload != nullptr && video_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc)) ||
+								 (_red_enabled && red_payload != nullptr && red_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc));
+	_video_transport_cc_enabled = has_twcc_extmap && has_twcc_fb;
+
+	// Generic NACK feedback must be negotiated alongside matching RTX payload types.
+	// Raw codec RTX checks generic nack on the codec PT; RED-RTX checks generic nack on RED PT
+	// (or on the codec PT, as Chrome/OME advertise nack on the video codec PT even with RED).
+	const bool codec_nack_enabled = (video_payload != nullptr && video_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::Nack));
+	const bool red_nack_enabled	  = _red_enabled &&
+									((red_payload != nullptr && red_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::Nack)) ||
+									 codec_nack_enabled);
+
 	// Raw video codec RTX (PT = video PT + 1, apt = video PT), including WHEP sessions.
-	if (_video_payload_type != 0 &&
+	if (_video_payload_type != 0 && codec_nack_enabled &&
 		HasMatchingRtxPayload(peer_media_desc, static_cast<uint8_t>(_video_payload_type + 1), _video_payload_type))
 	{
 		_rtx_enabled = true;
 	}
 
 	// RED RTX (PT = RED_RTX_PAYLOAD_TYPE, apt = RED_PAYLOAD_TYPE), tracked independently of codec RTX.
-	if (_red_enabled &&
+	if (_red_enabled && red_nack_enabled &&
 		HasMatchingRtxPayload(peer_media_desc, static_cast<uint8_t>(FixedRtcPayloadType::RED_RTX_PAYLOAD_TYPE), red_pt))
 	{
 		_red_rtx_enabled = true;
@@ -629,7 +657,7 @@ void RtcSession::SendThreadProc()
 		if (now - last_log > std::chrono::seconds(5))
 		{
 			last_log = now;
-			const uint64_t drops = _send_queue_drops.load(std::memory_order_relaxed);
+			const uint64_t drops = _resilience_counters.GetSendQueueDroppedPackets();
 			const uint64_t enq	 = _send_enqueued.load(std::memory_order_relaxed);
 			const uint64_t proc	 = _send_processed.load(std::memory_order_relaxed);
 			const size_t q_size	 = GetSendQueueSize();
@@ -1340,6 +1368,7 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		return;
 	}
 
+	uint64_t dropped = 0;
 	{
 		std::lock_guard<std::mutex> lock(_send_queue_mutex);
 		if (_send_queue_open == false)
@@ -1350,10 +1379,15 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		while (_send_queue.size() >= kHardDropQueuePackets)
 		{
 			_send_queue.pop_front();
-			_send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+			dropped++;
 		}
 
 		_send_queue.push_back(std::move(session_packet));
+	}
+
+	if (dropped > 0)
+	{
+		RecordSendQueueDrops(dropped);
 	}
 
 	_send_enqueued.fetch_add(1, std::memory_order_relaxed);
@@ -1530,29 +1564,35 @@ void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_pa
 							 std::chrono::steady_clock::now() - t_send0)
 							 .count();
 
+	const auto &stream_ptr = GetStream();
+
 	if (sent)
 	{
 		UpdateMediaRateSample(send_packet->GetDataLength());
+		if (is_video && is_fec)
+		{
+			_resilience_counters.IncUlpfecSentPackets();
+			if (stream_ptr != nullptr)
+			{
+				static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncUlpfecSentPackets();
+			}
+		}
 	}
 
 	if (sent && send_packet->IsLastPacketOfFrame() && mon::openmetrics::FrameLatencyManager::GetInstance()->IsEnabled())
 	{
 		const auto &stamps = send_packet->GetFrameLatencyStamps();
-		if (stamps.arrival_us > 0)
+		if (stamps.arrival_us > 0 && stream_ptr != nullptr)
 		{
-			auto stream_ptr = GetStream();
-			if (stream_ptr != nullptr)
-			{
-				auto media_type = is_video ? cmn::MediaType::Video : cmn::MediaType::Audio;
-				mon::openmetrics::FrameLatencyManager::GetInstance()->OnWebRtcFrameSent(
-					*stream_ptr,
-					send_packet->GetTrackId(),
-					media_type,
-					GetId(),
-					stamps,
-					mon::openmetrics::NowSystemMicros(),
-					&_egress_latency);
-			}
+			auto media_type = is_video ? cmn::MediaType::Video : cmn::MediaType::Audio;
+			mon::openmetrics::FrameLatencyManager::GetInstance()->OnWebRtcFrameSent(
+				*stream_ptr,
+				send_packet->GetTrackId(),
+				media_type,
+				GetId(),
+				stamps,
+				mon::openmetrics::NowSystemMicros(),
+				&_egress_latency);
 		}
 	}
 
@@ -1594,7 +1634,7 @@ void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_pa
 	if (sent)
 	{
 		RecordSentBytes(send_packet->GetDataLength());
-		if (auto stream_ptr = GetStream(); stream_ptr != nullptr)
+		if (stream_ptr != nullptr)
 		{
 			MonitorInstance->IncreaseBytesOut(*stream_ptr, PublisherType::Webrtc, send_packet->GetDataLength());
 		}
@@ -1823,7 +1863,9 @@ bool RtcSession::ProcessReceiverReport(const std::shared_ptr<RtcpInfo> &rtcp_inf
 
 bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 {
-	if (_rtx_enabled == false && _red_rtx_enabled == false)
+	// Gate on the active mode's repair capability before inspecting sent-log entries or recording misses.
+	const bool repair_enabled = _red_enabled ? _red_rtx_enabled : _rtx_enabled;
+	if (repair_enabled == false)
 	{
 		return true;
 	}
@@ -1851,6 +1893,8 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 		auto sent_log = TraceRtpSentByVideoSeqNo(seq_no);
 		if (sent_log == nullptr)
 		{
+			_resilience_counters.IncRtxDroppedMiss();
+			stream->GetResilienceCounters().IncRtxDroppedMiss();
 			if (debug_rtx)
 			{
 				logtw("RtxDebug session=%u nack_seq=%u miss=sent_log", GetId(), seq_no);
@@ -1869,6 +1913,8 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 
 		if (IsSupersededByKeyframe(sent_log->_packet_index))
 		{
+			_resilience_counters.IncRtxDroppedSuperseded();
+			stream->GetResilienceCounters().IncRtxDroppedSuperseded();
 			if (debug_rtx)
 			{
 				logtw("RtxDebug session=%u nack_seq=%u skipped (superseded by a keyframe)", GetId(), seq_no);
@@ -1881,6 +1927,8 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 		auto rtx_packet = stream->GetRtxRtpPacket(sent_log->_track_id, sent_log->_payload_type, sent_log->_origin_sequence_number);
 		if (rtx_packet == nullptr)
 		{
+			_resilience_counters.IncRtxDroppedMiss();
+			stream->GetResilienceCounters().IncRtxDroppedMiss();
 			if (debug_rtx)
 			{
 				logtw("RtxDebug session=%u nack_seq=%u miss=history track=%u pt=%u origin_seq=%u fec=%d", GetId(), seq_no,
@@ -2154,6 +2202,11 @@ bool RtcSession::ShedVideo(const std::shared_ptr<const RtpPacket> &packet, bool 
 		else
 		{
 			_shed_frames++;
+			_resilience_counters.IncShedVideoFrames();
+			if (const auto &stream_ptr = GetStream(); stream_ptr != nullptr)
+			{
+				static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncShedVideoFrames();
+			}
 		}
 	}
 
@@ -2396,6 +2449,19 @@ bool RtcSession::ConsumeRtxBudget(size_t bytes)
 	return true;
 }
 
+void RtcSession::RecordSendQueueDrops(uint64_t count)
+{
+	if (count == 0)
+	{
+		return;
+	}
+	_resilience_counters.IncSendQueueDroppedPackets(count);
+	if (const auto &stream_ptr = GetStream(); stream_ptr != nullptr)
+	{
+		static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncSendQueueDroppedPackets(count);
+	}
+}
+
 void RtcSession::EnqueueRtx(PendingRtx &&pending)
 {
 	if (pending.packet == nullptr)
@@ -2403,6 +2469,7 @@ void RtcSession::EnqueueRtx(PendingRtx &&pending)
 		return;
 	}
 
+	uint64_t dropped = 0;
 	{
 		std::lock_guard<std::mutex> lock(_send_queue_mutex);
 		if (_send_queue_open == false)
@@ -2429,7 +2496,7 @@ void RtcSession::EnqueueRtx(PendingRtx &&pending)
 				}
 			}
 			_rtx_queue.pop_front();
-			_send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+			dropped++;
 		}
 
 		if (pending.is_padding_replay)
@@ -2437,6 +2504,11 @@ void RtcSession::EnqueueRtx(PendingRtx &&pending)
 			_pending_padding_replay_counts[pending.original_sequence_number]++;
 		}
 		_rtx_queue.push_back(std::move(pending));
+	}
+
+	if (dropped > 0)
+	{
+		RecordSendQueueDrops(dropped);
 	}
 
 	_send_queue_cv.notify_one();
@@ -2507,12 +2579,26 @@ void RtcSession::SendRtxLocked(const PendingRtx &pending)
 
 	if (pending.is_padding_replay == false && IsSupersededByKeyframe(pending.packet_index))
 	{
+		_resilience_counters.IncRtxDroppedSuperseded();
+		if (const auto &stream_ptr = GetStream(); stream_ptr != nullptr)
+		{
+			static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncRtxDroppedSuperseded();
+		}
 		return;
 	}
 
 	// Charge both repairs and padding replays against the single send-side 1x RTX budget.
+	// Only count NACK-triggered repairs in rtx_dropped_requests{reason="budget"} (not internal padding replays).
 	if (ConsumeRtxBudget(rtx_packet->GetDataLength()) == false)
 	{
+		if (pending.is_padding_replay == false)
+		{
+			_resilience_counters.IncRtxDroppedBudget();
+			if (const auto &stream_ptr = GetStream(); stream_ptr != nullptr)
+			{
+				static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncRtxDroppedBudget();
+			}
+		}
 		return;
 	}
 
@@ -2560,20 +2646,19 @@ void RtcSession::SendRtxLocked(const PendingRtx &pending)
 
 	if (sent)
 	{
+		_resilience_counters.IncRtxSentPackets();
 		RecordSentBytes(rtx_packet->GetDataLength());
-		if (auto stream_ptr = GetStream(); stream_ptr != nullptr)
+		if (const auto &stream_ptr = GetStream(); stream_ptr != nullptr)
 		{
 			MonitorInstance->IncreaseBytesOut(*stream_ptr, PublisherType::Webrtc, rtx_packet->GetDataLength());
-		}
+			static_cast<RtcStream *>(stream_ptr.get())->GetResilienceCounters().IncRtxSentPackets();
 
-		// Schedule FEC padding replay only after a repair actually went out.
-		// OME_TEST_NO_PADDING_REPLAY=1 turns the replay off, to measure what it is worth.
-		static const bool no_padding_replay = std::getenv("OME_TEST_NO_PADDING_REPLAY") != nullptr;
-		if (pending.is_padding_replay == false && no_padding_replay == false)
-		{
-			if (auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream()); rtc_stream != nullptr)
+			// Schedule FEC padding replay only after a repair actually went out.
+			// OME_TEST_NO_PADDING_REPLAY=1 turns the replay off, to measure what it is worth.
+			static const bool no_padding_replay = std::getenv("OME_TEST_NO_PADDING_REPLAY") != nullptr;
+			if (pending.is_padding_replay == false && no_padding_replay == false)
 			{
-				ReannounceFecPadding(rtc_stream, pending.original_sequence_number);
+				ReannounceFecPadding(std::static_pointer_cast<RtcStream>(stream_ptr), pending.original_sequence_number);
 			}
 		}
 	}
@@ -2652,7 +2737,8 @@ void RtcSession::ReannounceFecPadding(const std::shared_ptr<RtcStream> &stream, 
 			continue;
 		}
 
-		bool enqueued = false;
+		bool enqueued	 = false;
+		uint64_t dropped = 0;
 		{
 			std::lock_guard<std::mutex> lock(_send_queue_mutex);
 			if (_send_queue_open == false)
@@ -2682,7 +2768,7 @@ void RtcSession::ReannounceFecPadding(const std::shared_ptr<RtcStream> &stream, 
 							}
 						}
 						_rtx_queue.pop_front();
-						_send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+						dropped++;
 					}
 
 					auto padding = std::make_shared<RtxRtpPacket>(*rtx_packet);
@@ -2693,6 +2779,11 @@ void RtcSession::ReannounceFecPadding(const std::shared_ptr<RtcStream> &stream, 
 				}
 				enqueued = true;
 			}
+		}
+
+		if (dropped > 0)
+		{
+			RecordSendQueueDrops(dropped);
 		}
 
 		if (enqueued)

@@ -191,6 +191,11 @@ namespace pub
 
 		const std::chrono::system_clock::time_point &GetStartedTime() const;
 
+		virtual std::optional<mon::openmetrics::WebRtcResilienceSnapshot> GetStreamWebRtcResilienceSnapshot() const
+		{
+			return std::nullopt;
+		}
+
 	protected:
 		Stream(const std::shared_ptr<Application> application, const info::Stream &info);
 		virtual ~Stream();

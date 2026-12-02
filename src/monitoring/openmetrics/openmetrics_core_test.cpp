@@ -14,6 +14,7 @@
 #include "openmetrics_cache.h"
 #include "openmetrics_collectors.h"
 #include "openmetrics_formatter.h"
+#include "webrtc_resilience_metrics.h"
 
 namespace
 {
@@ -180,4 +181,68 @@ TEST(OpenMetricsCoreTest, ScrapeCacheAndGzipRoundTrip)
 	EXPECT_EQ(gz->At(0), 0x1f);
 	EXPECT_EQ(gz->At(1), 0x8b);
 	EXPECT_EQ(DecompressGzip(gz), sample);
+}
+
+TEST(OpenMetricsCoreTest, WebRtcResilienceMetricsConformToOpenMetrics100)
+{
+	using namespace mon::openmetrics;
+
+	WebRtcResilienceCounters counters;
+	counters.IncRtxSentPackets(12);
+	counters.IncRtxDroppedSuperseded(3);
+	counters.IncRtxDroppedBudget(4);
+	counters.IncRtxDroppedMiss(2);
+	counters.IncUlpfecSentPackets(7);
+	counters.IncShedVideoFrames(5);
+	counters.IncSendQueueDroppedPackets(6);
+
+	// 1. Stream-level metrics
+	{
+		OpenMetricsBuilder b;
+		DeclareWebRtcStreamResilienceFamilies(b);
+		std::vector<Label> slabels = {{"vhost", "default"}, {"app", "app"}, {"stream", "live"}};
+		AppendWebRtcStreamResilienceSamples(b, slabels, counters.Snapshot());
+
+		std::string out = b.Finish();
+		EXPECT_NE(out.find("# TYPE ome_stream_webrtc_rtx_sent_packets counter\n# UNIT ome_stream_webrtc_rtx_sent_packets packets\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_rtx_sent_packets_total{vhost=\"default\",app=\"app\",stream=\"live\"} 12\n"), std::string::npos);
+		EXPECT_NE(out.find("# TYPE ome_stream_webrtc_rtx_dropped_requests counter\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_rtx_dropped_requests_total{vhost=\"default\",app=\"app\",stream=\"live\",reason=\"superseded\"} 3\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_rtx_dropped_requests_total{vhost=\"default\",app=\"app\",stream=\"live\",reason=\"budget\"} 4\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_rtx_dropped_requests_total{vhost=\"default\",app=\"app\",stream=\"live\",reason=\"miss\"} 2\n"), std::string::npos);
+		EXPECT_NE(out.find("# TYPE ome_stream_webrtc_ulpfec_sent_packets counter\n# UNIT ome_stream_webrtc_ulpfec_sent_packets packets\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_ulpfec_sent_packets_total{vhost=\"default\",app=\"app\",stream=\"live\"} 7\n"), std::string::npos);
+		EXPECT_NE(out.find("# TYPE ome_stream_webrtc_shed_video_frames counter\n# UNIT ome_stream_webrtc_shed_video_frames frames\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_shed_video_frames_total{vhost=\"default\",app=\"app\",stream=\"live\"} 5\n"), std::string::npos);
+		EXPECT_NE(out.find("# TYPE ome_stream_webrtc_send_queue_dropped_packets counter\n# UNIT ome_stream_webrtc_send_queue_dropped_packets packets\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_stream_webrtc_send_queue_dropped_packets_total{vhost=\"default\",app=\"app\",stream=\"live\"} 6\n"), std::string::npos);
+		ASSERT_GE(out.size(), 6u);
+		EXPECT_EQ(out.substr(out.size() - 6), "# EOF\n");
+	}
+
+	// 2. Session-level metrics: adaptive playout delay omitted when inactive, emitted in seconds when active
+	{
+		OpenMetricsBuilder b;
+		DeclareWebRtcSessionResilienceFamilies(b);
+		std::vector<Label> sess_inactive = {{"publisher", "webrtc"}, {"session_id", "1"}};
+		std::vector<Label> sess_active	 = {{"publisher", "webrtc"}, {"session_id", "2"}};
+
+		AppendWebRtcSessionResilienceSamples(b, sess_inactive, counters.Snapshot(std::nullopt));
+		AppendWebRtcSessionResilienceSamples(b, sess_active, counters.Snapshot(240));
+
+		std::string out = b.Finish();
+		EXPECT_NE(out.find("ome_session_webrtc_rtx_sent_packets_total{publisher=\"webrtc\",session_id=\"1\"} 12\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_rtx_dropped_requests_total{publisher=\"webrtc\",session_id=\"1\",reason=\"superseded\"} 3\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_rtx_dropped_requests_total{publisher=\"webrtc\",session_id=\"1\",reason=\"budget\"} 4\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_rtx_dropped_requests_total{publisher=\"webrtc\",session_id=\"1\",reason=\"miss\"} 2\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_ulpfec_sent_packets_total{publisher=\"webrtc\",session_id=\"1\"} 7\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_shed_video_frames_total{publisher=\"webrtc\",session_id=\"1\"} 5\n"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_send_queue_dropped_packets_total{publisher=\"webrtc\",session_id=\"1\"} 6\n"), std::string::npos);
+
+		EXPECT_NE(out.find("# TYPE ome_session_webrtc_playout_delay_min_seconds gauge\n# UNIT ome_session_webrtc_playout_delay_min_seconds seconds\n"), std::string::npos);
+		EXPECT_EQ(out.find("ome_session_webrtc_playout_delay_min_seconds{publisher=\"webrtc\",session_id=\"1\"}"), std::string::npos);
+		EXPECT_NE(out.find("ome_session_webrtc_playout_delay_min_seconds{publisher=\"webrtc\",session_id=\"2\"} 0.24\n"), std::string::npos);
+		ASSERT_GE(out.size(), 6u);
+		EXPECT_EQ(out.substr(out.size() - 6), "# EOF\n");
+	}
 }

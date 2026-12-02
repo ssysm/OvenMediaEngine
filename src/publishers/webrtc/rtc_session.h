@@ -138,6 +138,16 @@ public:
 		return _red_rtx_enabled;
 	}
 
+	bool IsRtxEnabled() const
+	{
+		return _rtx_enabled;
+	}
+
+	bool IsVideoTransportCcEnabled() const
+	{
+		return _video_transport_cc_enabled;
+	}
+
 	// WHEP (ssysm fork): a session negotiated over WHEP has no signalling WebSocket, and the player
 	// picked the payload types and extension ids, so each sent packet is rewritten with `rule`.
 	// Must be called before the session is added to the stream.
@@ -203,6 +213,16 @@ public:
 		return out;
 	}
 
+	std::optional<mon::openmetrics::WebRtcResilienceSnapshot> GetSessionWebRtcResilienceSnapshot() const override
+	{
+		std::optional<int> adaptive_min_ms;
+		if (IsAdaptivePlayoutDelayActive())
+		{
+			adaptive_min_ms = _playout_min_ms.load(std::memory_order_relaxed);
+		}
+		return _resilience_counters.Snapshot(adaptive_min_ms);
+	}
+
 private:
 	struct PendingRtx
 	{
@@ -249,6 +269,7 @@ private:
 	bool IsSupersededByKeyframe(uint64_t packet_index) const;
 	// Single send-side 1x RTX token bucket shared by repairs and padding replays.
 	bool ConsumeRtxBudget(size_t bytes);
+	void RecordSendQueueDrops(uint64_t count);
 
 	uint8_t GetOriginPayloadTypeFromRedRtpPacket(const std::shared_ptr<const RedRtpPacket> &red_rtp_packet);
 
@@ -320,7 +341,6 @@ private:
 
 	std::mutex _send_thread_mutex;
 	std::thread _send_thread;
-	std::atomic<uint64_t> _send_queue_drops{0};
 	std::atomic<uint64_t> _send_enqueued{0};
 	std::atomic<uint64_t> _send_processed{0};
 
@@ -545,4 +565,5 @@ private:
 	session_id_t _ice_session_id;
 	std::atomic<double> _rtcp_rtt_seconds{0.0};
 	mon::openmetrics::SessionEgressLatency _egress_latency;
+	mon::openmetrics::WebRtcResilienceCounters _resilience_counters;
 };

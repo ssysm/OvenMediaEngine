@@ -105,6 +105,16 @@ public:
 		return _video_shedding_enabled;
 	}
 
+	mon::openmetrics::WebRtcResilienceCounters &GetResilienceCounters()
+	{
+		return _resilience_counters;
+	}
+
+	std::optional<mon::openmetrics::WebRtcResilienceSnapshot> GetStreamWebRtcResilienceSnapshot() const override
+	{
+		return _resilience_counters.Snapshot();
+	}
+
 private:
 	void RebuildDemandedTracksUnlocked();
 	void LogDemandedTracksUnlocked() const;
@@ -180,6 +190,8 @@ private:
 	bool _adaptive_playout_delay_enabled = false;
 	bool _send_pacing_enabled			 = false;
 	bool _video_shedding_enabled		 = false;
+
+	mon::openmetrics::WebRtcResilienceCounters _resilience_counters;
 
 	// Enabled when pace groups are created (always in production when workers > 0
 	// or JitterBuffer is enabled): packetize runs on per-rung PaceGroup threads.
