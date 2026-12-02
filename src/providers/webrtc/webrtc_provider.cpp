@@ -199,7 +199,33 @@ namespace pvd
 		if (StartSignallingServers(server_config, webrtc_bind_config) &&
 			StartICEPorts(server_config, webrtc_bind_config))
 		{
-			return PushProvider::Start();
+			if (PushProvider::Start() == false)
+			{
+				return false;
+			}
+			_ingest_timer.Push(
+				[this](void *) -> ov::DelayQueueAction {
+					std::vector<std::shared_ptr<WebRTCStream>> streams;
+					{
+						std::shared_lock<std::shared_mutex> lock(_session_key_stream_map_guard);
+						streams.reserve(_session_key_stream_map.size());
+						for (const auto &entry : _session_key_stream_map)
+						{
+							if (entry.second != nullptr)
+							{
+								streams.push_back(entry.second);
+							}
+						}
+					}
+					for (const auto &stream : streams)
+					{
+						stream->OnPeriodicTick();
+					}
+					return ov::DelayQueueAction::Repeat;
+				},
+				INGEST_TIMER_INTERVAL_MS);
+			_ingest_timer.Start();
+			return true;
 		}
 
 		logte("An error occurred while binding %s listeners. Stopping RtcSignallingServer...", GetProviderName());
@@ -225,6 +251,8 @@ namespace pvd
 
 	bool WebRTCProvider::Stop()
 	{
+		_ingest_timer.Stop();
+
 		IcePortManager::GetInstance()->Release(IcePortObserver::GetSharedPtr());
 
 		if (_signalling_server != nullptr)

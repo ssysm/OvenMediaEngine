@@ -103,8 +103,22 @@ public:
 	bool SetDependencyDescriptorExtId(uint8_t dd_extension_id);
 
 	bool IsTransportCcFeedbackEnabled() const;
-	bool EnableTransportCcFeedback(uint8_t extension_id);
+	bool EnableTransportCcFeedback(uint8_t extension_id, uint32_t feedback_interval_ms = TRANSPORT_CC_CYCLE_MS);
 	void DisableTransportCcFeedback();
+
+	void SetRtcpReducedSize(bool enabled) { _rtcp_reduced_size.store(enabled, std::memory_order_relaxed); }
+	bool IsRtcpReducedSize() const { return _rtcp_reduced_size.load(std::memory_order_relaxed); }
+
+	// Services time-based deadlines (pending TWCC feedback flushes, idle video
+	// jitter buffer discard/reorder deadlines, and NACK retries) even when no
+	// further RTP packets arrive.
+	void OnPeriodicTick(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
+	// Test/tuning helper for non-NACK jitter buffer deadlines on a video track.
+	bool SetNonNackJitterBufferDeadlines(uint32_t track_id, uint32_t non_nack_hold_ms, uint32_t reorder_window_ms);
+
+	std::optional<uint32_t> GetMediaSsrc(uint32_t track_id) const;
+	bool HasBufferedKeyframe(uint32_t track_id) const;
 
 	// These functions help the next node to not have to parse the packet again.
 	// Because next node receives raw data format.
@@ -144,15 +158,18 @@ private:
 	// touches tracks that have pending work.
 	void TickOtherTracks(uint32_t arriving_track_id) OV_REQUIRES(_receive_lock);
 
-	std::shared_ptr<RtpFrameJitterBuffer> GetJitterBuffer(uint32_t track_id);
-	std::shared_ptr<RtpMinimalJitterBuffer> GetMinimalJitterBuffer(uint32_t track_id);
+	std::shared_ptr<RtpFrameJitterBuffer> GetJitterBuffer(uint32_t track_id) const;
+	std::shared_ptr<RtpMinimalJitterBuffer> GetMinimalJitterBuffer(uint32_t track_id) const;
 	std::shared_ptr<MediaTrack> GetTrack(uint32_t track_id) const;
 
 	std::shared_ptr<RtpReceiveStatistics> GetOrCreateReceiveStatistics(uint32_t track_id, uint32_t ssrc, uint32_t clock_rate);
 	std::shared_ptr<RtpReceiveStatistics> FindReceiveStatistics(uint32_t track_id) const;
 
-	// Returns the transport-cc feedback packet to send (nullptr if not due yet)
-	std::shared_ptr<RtcpPacket> GenerateTransportCcFeedbackIfNeeded(const std::shared_ptr<RtpPacket> &packet, uint32_t receiver_ssrc, bool is_video, bool marker);
+	std::shared_ptr<RtcpTransportCcFeedbackGenerator> GetOrCreateTransportCcGenerator(uint32_t receiver_ssrc);
+	void RecordAndFlushTransportCcFeedback(const std::shared_ptr<RtpPacket> &packet, uint32_t receiver_ssrc,
+										   std::chrono::steady_clock::time_point arrival_time);
+	void FlushTransportCcFeedbackIfDue(std::chrono::steady_clock::time_point now);
+	void ServiceTrackDeadlines(uint32_t track_id, const std::shared_ptr<RtpFrameJitterBuffer> &jitter_buffer) OV_REQUIRES(_receive_lock);
 
 	void SetLastSentRtpPacket(const std::shared_ptr<RtpPacket> &packet);
 	void SetLastSentRtcpPacket(const std::shared_ptr<RtcpPacket> &packet);
@@ -190,6 +207,11 @@ private:
 
 	std::atomic<bool> _transport_cc_feedback_enabled = false;
 	std::atomic<uint8_t> _transport_cc_feedback_extension_id = 0;
+	std::atomic<uint32_t> _transport_cc_feedback_interval_ms = TRANSPORT_CC_CYCLE_MS;
+	std::atomic<bool> _rtcp_reduced_size = false;
+	// Serializes building and sending TWCC RTCP feedback across media, RTX probe,
+	// RTCP, and periodic timer paths so fb_pkt_count arrives in wire order.
+	ov::Mutex _twcc_feedback_writer_lock;
 
 	// _receive_statistics_lock guards _receive_statistics (track_id : receiver statistics)
 	std::unordered_map<uint32_t, std::shared_ptr<RtpReceiveStatistics>> _receive_statistics;

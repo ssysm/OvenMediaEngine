@@ -64,9 +64,10 @@ namespace pvd
 			return nullptr;
 		}
 
-		bool transport_cc_enabled = true;
+		const auto &webrtc_cfg = GetConfig().GetProviders().GetWebrtcProvider();
+		bool transport_cc_enabled = webrtc_cfg.GetTransportCc().IsEnabled();
 		bool composition_time_enabled = true;
-		bool rtx_enabled = GetConfig().GetProviders().GetWebrtcProvider().GetRtx().IsEnabled();
+		bool rtx_enabled = webrtc_cfg.GetRtx().IsEnabled();
 
 		auto offer_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
 		offer_sdp->SetOrigin("OvenMediaEngine", ov::Random::GenerateUInt32(), 2, "IN", 4, "127.0.0.1");
@@ -96,6 +97,7 @@ namespace pvd
 		video_media_desc->SetSetup(MediaDescription::SetupType::ActPass);
 		video_media_desc->UseDtls(true);
 		video_media_desc->UseRtcpMux(true);
+		video_media_desc->UseRtcpRsize(true);
 		video_media_desc->SetDirection(MediaDescription::Direction::RecvOnly);
 		if (transport_cc_enabled)
 		{
@@ -119,7 +121,10 @@ namespace pvd
 			payload->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
 		}
 		payload->EnableRtcpFb(PayloadAttr::RtcpFbType::NackPli, true);
-		payload->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+		if (transport_cc_enabled)
+		{
+			payload->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+		}
 		video_media_desc->AddPayload(payload);
 
 		// H264 RTX
@@ -171,6 +176,7 @@ namespace pvd
 		audio_media_desc->SetSetup(MediaDescription::SetupType::ActPass);
 		audio_media_desc->UseDtls(true);
 		audio_media_desc->UseRtcpMux(true);
+		audio_media_desc->UseRtcpRsize(true);
 		audio_media_desc->SetDirection(MediaDescription::Direction::RecvOnly);
 		audio_media_desc->SetMediaType(MediaDescription::MediaType::Audio);
 
@@ -220,13 +226,28 @@ namespace pvd
 
 	std::shared_ptr<SessionDescription> WebRTCApplication::CreateAnswerSDP(const std::shared_ptr<const SessionDescription> &offer_sdp, const ov::String &local_ufrag, const std::set<IceCandidate> &ice_candidates)
 	{
-		if(offer_sdp == nullptr)
+		if (offer_sdp == nullptr || _certificate == nullptr)
 		{
 			return nullptr;
 		}
 
-		bool rtx_enabled = GetConfig().GetProviders().GetWebrtcProvider().GetRtx().IsEnabled();
-		int start_bitrate_kbps = GetConfig().GetProviders().GetWebrtcProvider().GetStartBitrateHint();
+		return BuildAnswerSDP(offer_sdp, local_ufrag, ice_candidates, _certificate->GetFingerprint("sha-256"), GetConfig().GetProviders().GetWebrtcProvider());
+	}
+
+	std::shared_ptr<SessionDescription> WebRTCApplication::BuildAnswerSDP(const std::shared_ptr<const SessionDescription> &offer_sdp,
+																		  const ov::String &local_ufrag,
+																		  const std::set<IceCandidate> &ice_candidates,
+																		  const ov::String &fingerprint_sha256,
+																		  const cfg::vhost::app::pvd::WebrtcProvider &config)
+	{
+		if (offer_sdp == nullptr)
+		{
+			return nullptr;
+		}
+
+		bool rtx_enabled = config.GetRtx().IsEnabled();
+		bool transport_cc_enabled = config.GetTransportCc().IsEnabled();
+		int start_bitrate_kbps = config.GetStartBitrateHint();
 
 		auto answer_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Answer);
 		answer_sdp->SetOrigin("OvenMediaEngine", ov::Random::GenerateUInt32(), 2, "IN", 4, "127.0.0.1");
@@ -270,6 +291,12 @@ namespace pvd
 			}
 			answer_media_desc->UseRtcpMux(true);
 
+			// rtcp-rsize (RFC 5506): echo only when offered by the peer
+			if (offer_media_desc->IsUseRtcpRsize())
+			{
+				answer_media_desc->UseRtcpRsize(true);
+			}
+
 			// recvonly
 			answer_media_desc->SetDirection(MediaDescription::Direction::RecvOnly);
 
@@ -282,7 +309,7 @@ namespace pvd
 			// ice-ufrag, ice-pwd, ice-options, fingerprint
 			answer_media_desc->SetIceUfrag(ice_local_ufrag);
 			answer_media_desc->SetIcePwd(ice_local_pwd);
-			answer_media_desc->SetFingerprint("sha-256", _certificate->GetFingerprint("sha-256"));
+			answer_media_desc->SetFingerprint("sha-256", fingerprint_sha256);
 
 			// setup
 			if (offer_media_desc->GetSetup() == MediaDescription::SetupType::Passive)
@@ -306,12 +333,27 @@ namespace pvd
 				answer_media_desc->SetCname(offer_media_desc->GetCname().value());
 			}
 
-			// transport-cc
+			// transport-cc: exact URI match with session-level fallback; only negotiate
+			// when the offered direction allows publisher -> server TWCC headers.
+			bool has_transport_cc_extmap = false;
 			uint8_t extmap_id = 0;
 			ov::String extmap_attribute;
-			if (offer_media_desc->FindExtmapItem("transport-wide-cc", extmap_id, extmap_attribute))
+			MediaDescription::Direction extmap_dir = MediaDescription::Direction::Unknown;
+			if (transport_cc_enabled &&
+				offer_sdp->FindExtmapExactForMedia(offer_media_desc, RTP_HEADER_EXTENSION_TRANSPORT_CC_ATTRIBUTE, extmap_id, extmap_attribute, &extmap_dir) &&
+				(extmap_dir == MediaDescription::Direction::SendOnly || extmap_dir == MediaDescription::Direction::SendRecv))
 			{
-				answer_media_desc->AddExtmap(extmap_id, extmap_attribute);
+				MediaDescription::Direction explicit_offer_dir = offer_media_desc->GetExtmapDirection(extmap_id);
+				if (explicit_offer_dir == MediaDescription::Direction::Unknown)
+				{
+					explicit_offer_dir = offer_sdp->GetExtmapDirection(extmap_id);
+				}
+				MediaDescription::Direction answer_extmap_dir =
+					(explicit_offer_dir == MediaDescription::Direction::SendOnly)
+						? MediaDescription::Direction::RecvOnly
+						: MediaDescription::Direction::Unknown;
+				answer_media_desc->AddExtmap(extmap_id, extmap_attribute, answer_extmap_dir);
+				has_transport_cc_extmap = true;
 			}
 
 			// CompositionTime
@@ -426,30 +468,33 @@ namespace pvd
 					answer_payload->SetFmtp(ApplyStartBitrateHint(answer_payload->GetFmtp(), start_bitrate_kbps));
 				}
 
-				// rtcp-fb
-
-				// CCM FIR
-				if (offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::CcmFir))
+				// rtcp-fb (primary payloads only; RTX payloads do not carry media feedback attributes)
+				if (offer_payload->GetCodec() != PayloadAttr::SupportCodec::RTX)
 				{
-					answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::CcmFir, true);
-				}
+					// CCM FIR
+					if (offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::CcmFir))
+					{
+						answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::CcmFir, true);
+					}
 
-				// NACK
-				if (rtx_for_this_media && offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::Nack))
-				{
-					answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
-				}
+					// NACK
+					if (rtx_for_this_media && offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::Nack))
+					{
+						answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
+					}
 
-				// NACK PLI
-				if (offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::NackPli))
-				{
-					answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::NackPli, true);
-				}
+					// NACK PLI
+					if (offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::NackPli))
+					{
+						answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::NackPli, true);
+					}
 
-				// Transport CC
-				if (offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc))
-				{
-					answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+					// Transport CC
+					if (transport_cc_enabled && has_transport_cc_extmap &&
+						offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc))
+					{
+						answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::TransportCc, true);
+					}
 				}
 
 				answer_media_desc->AddPayload(answer_payload);

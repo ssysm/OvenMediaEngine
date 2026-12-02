@@ -139,5 +139,8 @@ namespace pvd
 		mutable std::shared_mutex _session_key_stream_map_guard;
 		// Key: stream_key / Value: WebRTCStream
 		std::map<ov::String, std::shared_ptr<WebRTCStream>> _session_key_stream_map;
+
+		static constexpr int INGEST_TIMER_INTERVAL_MS = 20;
+		ov::DelayQueue _ingest_timer{"WebRtcIngest"};
 	};
 }  // namespace pvd

@@ -530,3 +530,72 @@ TEST(RtpFrameJitterBuffer, DropsLatePacketForProcessedTimestamp)
 	bool ok = buf.InsertPacket(MakeStampedPacket(100, true, true, kTimestamp));
 	EXPECT_FALSE(ok);
 }
+
+TEST(RtpFrameJitterBuffer, NonNackIncompleteHeadDiscardedAfterProgressDeadline)
+{
+	RtpFrameJitterBuffer buf;
+	buf.SetNonNackHoldMs(40);
+	int discards = 0;
+	buf.SetOnFrameDiscarded([&](bool arriving) {
+		discards++;
+		EXPECT_FALSE(arriving);
+	});
+
+	// Only an incomplete head arrives (no later complete frame).
+	buf.InsertPacket(MakeStampedPacket(100, true, false, kTimestamp));
+	EXPECT_FALSE(buf.HasAvailableFrame());
+	EXPECT_EQ(discards, 0);
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	EXPECT_FALSE(buf.HasAvailableFrame());
+	EXPECT_EQ(discards, 1);
+	EXPECT_TRUE(buf.IsEmpty());
+}
+
+TEST(RtpFrameJitterBuffer, NonNackInterFrameSequenceGapSurfacedAfterReorderWindow)
+{
+	RtpFrameJitterBuffer buf;
+	buf.SetReorderWindowMs(30);
+	int discards = 0;
+	buf.SetOnFrameDiscarded([&](bool arriving) {
+		discards++;
+		EXPECT_FALSE(arriving);
+	});
+
+	// Frame 1 (seq 100..101) emitted cleanly
+	buf.InsertPacket(MakeStampedPacket(100, true, false, kTimestamp));
+	buf.InsertPacket(MakeStampedPacket(101, false, true, kTimestamp));
+	ASSERT_NE(buf.PopAvailableFrame(), nullptr);
+	EXPECT_EQ(discards, 0);
+
+	// Entire Frame 2 (seq 102..103) is lost; complete delta Frame 3 (seq 104) arrives.
+	buf.InsertPacket(MakeStampedPacket(104, true, true, kTimestamp + 6000));
+	EXPECT_FALSE(buf.HasAvailableFrame());  // held during bounded reorder window
+	EXPECT_EQ(discards, 0);
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(45));
+	EXPECT_TRUE(buf.HasAvailableFrame());
+	EXPECT_EQ(discards, 1);
+	auto f3 = buf.PopAvailableFrame();
+	ASSERT_NE(f3, nullptr);
+	EXPECT_EQ(f3->Timestamp(), kTimestamp + 6000);
+	EXPECT_EQ(discards, 1);  // notified exactly once
+}
+
+TEST(RtpFrameJitterBuffer, DiscardCallbackInvokedOutsideJitterBufferMutex)
+{
+	RtpFrameJitterBuffer buf;
+	buf.SetNonNackHoldMs(20);
+	bool callback_ran = false;
+	buf.SetOnFrameDiscarded([&](bool) {
+		// Re-entering public locking methods on buf would deadlock if _lock were still held.
+		(void)buf.HasKeyframe();
+		EXPECT_TRUE(buf.IsEmpty());
+		callback_ran = true;
+	});
+
+	buf.InsertPacket(MakeStampedPacket(100, true, false, kTimestamp));
+	std::this_thread::sleep_for(std::chrono::milliseconds(35));
+	EXPECT_FALSE(buf.HasAvailableFrame());
+	EXPECT_TRUE(callback_ran);
+}

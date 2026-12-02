@@ -83,6 +83,13 @@ namespace pvd
 		_h264_bitstream_parser.SetConfig(H264BitstreamParser::Config{._parse_slice_type = true});
 
 		_fir_interval = config.GetFIRInterval();
+		_pli_min_interval_ms = config.GetPliMinIntervalMs();
+		_transport_cc_enabled = config.GetTransportCc().IsEnabled();
+		int twcc_interval_ms = config.GetTransportCc().GetFeedbackIntervalMs();
+		if (twcc_interval_ms > 0)
+		{
+			_transport_cc_feedback_interval_ms = static_cast<uint32_t>(twcc_interval_ms);
+		}
 		// A zero or negative MaxHoldMs would wrap to a huge hold, so fall back
 		// to the default in that case.
 		int max_hold_ms = config.GetRtx().GetMaxHoldMs();
@@ -234,8 +241,6 @@ namespace pvd
 		RegisterNextNode(nullptr);
 		ov::Node::Start();
 
-		_fir_timer.Start();
-
 		// _sent_sequence_header = false;
 
 		return pvd::Stream::Start();
@@ -269,14 +274,35 @@ namespace pvd
 			return false;
 		}
 
-		if (_rtp_rtcp->IsTransportCcFeedbackEnabled() == false && payload_attr->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc) == true)
+		if (track->GetMediaType() == cmn::MediaType::Video)
 		{
-			// a=extmap:id http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+			std::lock_guard<std::mutex> caps_lock(_track_fb_caps_lock);
+			_track_fb_caps[track->GetId()] = VideoTrackFeedbackCaps{
+				payload_attr->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::NackPli),
+				payload_attr->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::CcmFir)};
+		}
+
+		if (answer_media_desc->IsUseRtcpRsize())
+		{
+			_rtp_rtcp->SetRtcpReducedSize(true);
+		}
+
+		if (_transport_cc_enabled && _rtp_rtcp->IsTransportCcFeedbackEnabled() == false &&
+			payload_attr->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc) == true)
+		{
+			// Exact URI match with session-level fallback; verify extmap direction allows peer -> server flow.
 			uint8_t transport_cc_extension_id = 0;
 			ov::String transport_cc_extension_uri;
-			if (answer_media_desc->FindExtmapItem("transport-wide-cc-extensions", transport_cc_extension_id, transport_cc_extension_uri) == true)
+			MediaDescription::Direction twcc_dir = MediaDescription::Direction::Unknown;
+			if (_answer_sdp->FindExtmapExactForMedia(answer_media_desc, RTP_HEADER_EXTENSION_TRANSPORT_CC_ATTRIBUTE, transport_cc_extension_id, transport_cc_extension_uri, &twcc_dir) == true)
 			{
-				_rtp_rtcp->EnableTransportCcFeedback(transport_cc_extension_id);
+				bool allows_inbound = (_local_sdp->GetType() == SessionDescription::SdpType::Answer)
+										  ? (twcc_dir == MediaDescription::Direction::RecvOnly || twcc_dir == MediaDescription::Direction::SendRecv)
+										  : (twcc_dir == MediaDescription::Direction::SendOnly || twcc_dir == MediaDescription::Direction::SendRecv);
+				if (allows_inbound)
+				{
+					_rtp_rtcp->EnableTransportCcFeedback(transport_cc_extension_id, _transport_cc_feedback_interval_ms);
+				}
 			}
 		}
 
@@ -848,6 +874,10 @@ namespace pvd
 		if (bitstream == nullptr)
 		{
 			logte("%s - Could not depacketize packet : ssrc(%u)", GetName().CStr(), ssrc);
+			if (track->GetMediaType() == cmn::MediaType::Video)
+			{
+				OnRtpFrameDiscarded(track_id, _rtp_rtcp->HasBufferedKeyframe(track_id));
+			}
 			return;
 		}
 
@@ -1060,39 +1090,132 @@ namespace pvd
 		// The keyframe flag is only set downstream by the media router, so look at the bitstream
 		// here. Done before SendFrame, after which the router worker owns the packet and may
 		// replace its data while normalizing
+		auto now = std::chrono::steady_clock::now();
+		uint32_t target_key = ResolveFeedbackTargetKey(track_id);
 		if (track->GetMediaType() == cmn::MediaType::Video && IsKeyframe(codec_id, media_packet->GetData()))
 		{
-			logtd("Keyframe received track(%u)", track_id);
-			_keyframe_request_gate.OnKeyframeReceived(track_id, std::chrono::steady_clock::now());
+			logtd("Keyframe received track(%u) target(%u)", track_id, target_key);
+			_keyframe_request_gate.OnKeyframeReceived(target_key, now);
 		}
 
 		SendFrame(packet_to_send);
 
-		// Send FIR to reduce keyframe interval
+		// Send periodic FIR per target SSRC when negotiated and outside PLI->FIR cooldown.
 		// _fir_interval can be 0 to disable FIR sending. The default value is 3000 ms.
-		if (_fir_interval != 0 && _fir_timer.IsElapsed(_fir_interval) && track->GetMediaType() == cmn::MediaType::Video)
+		if (_fir_interval > 0 && track->GetMediaType() == cmn::MediaType::Video)
 		{
-			_fir_timer.Update();
-			logtd("Send FIR track(%u)", track_id);
-			_rtp_rtcp->SendFIR(track->GetId());
-			_keyframe_request_gate.OnPeriodicRequestSent(std::chrono::steady_clock::now());
+			auto caps = GetTrackFeedbackCaps(track_id);
+			if (caps.fir_enabled &&
+				_keyframe_request_gate.TryBeginFir(target_key, now,
+												   std::chrono::milliseconds(_fir_interval),
+												   std::chrono::milliseconds(std::max(_pli_min_interval_ms, 0))))
+			{
+				logtd("Send FIR track(%u) target(%u)", track_id, target_key);
+				bool sent = _rtp_rtcp->SendFIR(track_id);
+				_keyframe_request_gate.CommitFirSent(target_key, now, sent);
+			}
 		}
 
 		// Send Receiver Report
 	}
 
-	// From RtpRtcp node: the jitter buffer gave up on a frame of this track
+	WebRTCStream::VideoTrackFeedbackCaps WebRTCStream::GetTrackFeedbackCaps(uint32_t track_id) const
+	{
+		std::lock_guard<std::mutex> lock(_track_fb_caps_lock);
+		auto it = _track_fb_caps.find(track_id);
+		if (it == _track_fb_caps.end())
+		{
+			return {};
+		}
+		return it->second;
+	}
+
+	uint32_t WebRTCStream::ResolveFeedbackTargetKey(uint32_t track_id) const
+	{
+		if (_rtp_rtcp != nullptr)
+		{
+			auto media_ssrc = _rtp_rtcp->GetMediaSsrc(track_id);
+			if (media_ssrc.has_value())
+			{
+				return media_ssrc.value();
+			}
+		}
+		return track_id;
+	}
+
+	// From RtpRtcp node (jitter buffer discard / unparseable packet) or depacketizer failure
 	void WebRTCStream::OnRtpFrameDiscarded(uint32_t track_id, bool keyframe_arriving)
 	{
+		if (_pli_min_interval_ms <= 0 || _rtp_rtcp == nullptr)
+		{
+			return;
+		}
+
+		auto caps = GetTrackFeedbackCaps(track_id);
+		if (caps.pli_enabled == false)
+		{
+			return;
+		}
+
 		auto now = std::chrono::steady_clock::now();
-		bool request = _keyframe_request_gate.OnFrameDiscarded(track_id, now, std::chrono::milliseconds(_fir_interval), std::chrono::milliseconds(_nack_hold_ms), keyframe_arriving);
-		logtd("Frame discarded track(%u) keyframe_arriving(%s) request_keyframe(%s)", track_id, keyframe_arriving ? "true" : "false", request ? "true" : "false");
+		uint32_t target_key = ResolveFeedbackTargetKey(track_id);
+		bool request = _keyframe_request_gate.TryBeginPli(
+			target_key, now,
+			std::chrono::milliseconds(_pli_min_interval_ms),
+			keyframe_arriving);
+		logtd("Frame discarded track(%u) target(%u) keyframe_arriving(%s) request_keyframe(%s)",
+			  track_id, target_key, keyframe_arriving ? "true" : "false", request ? "true" : "false");
 		if (request == false)
 		{
 			return;
 		}
 
-		_rtp_rtcp->SendPLI(track_id);
+		bool sent = _rtp_rtcp->SendPLI(track_id);
+		_keyframe_request_gate.CommitPliSent(target_key, now, sent);
+	}
+
+	void WebRTCStream::OnPeriodicTick()
+	{
+		std::shared_lock<std::shared_mutex> lock(_start_stop_lock);
+		if (ov::Node::GetNodeState() != ov::Node::NodeState::Started || _rtp_rtcp == nullptr)
+		{
+			return;
+		}
+
+		auto now = std::chrono::steady_clock::now();
+		_rtp_rtcp->OnPeriodicTick(now);
+
+		if (_pli_min_interval_ms <= 0)
+		{
+			return;
+		}
+
+		std::vector<std::pair<uint32_t, VideoTrackFeedbackCaps>> tracks;
+		{
+			std::lock_guard<std::mutex> caps_lock(_track_fb_caps_lock);
+			tracks.reserve(_track_fb_caps.size());
+			for (const auto &entry : _track_fb_caps)
+			{
+				tracks.push_back(entry);
+			}
+		}
+
+		for (const auto &[track_id, caps] : tracks)
+		{
+			if (caps.pli_enabled == false)
+			{
+				continue;
+			}
+			uint32_t target_key = ResolveFeedbackTargetKey(track_id);
+			bool keyframe_arriving = _rtp_rtcp->HasBufferedKeyframe(track_id);
+			if (_keyframe_request_gate.PollPendingRecovery(target_key, now,
+														   std::chrono::milliseconds(_pli_min_interval_ms),
+														   keyframe_arriving))
+			{
+				bool sent = _rtp_rtcp->SendPLI(track_id);
+				_keyframe_request_gate.CommitPliSent(target_key, now, sent);
+			}
+		}
 	}
 
 	// Only a recovery picture counts; parameter sets alone carry no picture

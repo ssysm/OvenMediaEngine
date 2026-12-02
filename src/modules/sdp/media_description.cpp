@@ -90,7 +90,15 @@ bool MediaDescription::UpdateData(ov::String &sdp)
 	// Extmap
 	for (const auto &[id, attribute] : _extmap)
 	{
-		sdp.AppendFormat("a=extmap:%d %s\r\n", id, attribute.CStr());
+		auto dir = GetExtmapDirection(id);
+		if (dir != Direction::Unknown)
+		{
+			sdp.AppendFormat("a=extmap:%d/%s %s\r\n", id, DirectionToString(dir), attribute.CStr());
+		}
+		else
+		{
+			sdp.AppendFormat("a=extmap:%d %s\r\n", id, attribute.CStr());
+		}
 	}
 
 	// Payloads
@@ -466,10 +474,22 @@ bool MediaDescription::ParsingMediaLine(char type, std::string content)
 					break;
 				}
 
-				EnableRtcpFb(
-					ov::Converter::ToUInt32(match.GetGroupAt(1).GetValue().CStr()),
-					match.GetGroupAt(2).GetValue(),
-					true);
+				auto pt_str = match.GetGroupAt(1).GetValue();
+				auto fb_type = match.GetGroupAt(2).GetValue();
+				if (pt_str == "*")
+				{
+					for (auto &payload : _payload_list)
+					{
+						payload->EnableRtcpFb(fb_type, true);
+					}
+				}
+				else
+				{
+					EnableRtcpFb(
+						ov::Converter::ToUInt32(pt_str.CStr()),
+						fb_type,
+						true);
+				}
 			}
 			else if (content.compare(0, OV_COUNTOF("mid") - 1, "mid") == 0)
 			{
@@ -599,18 +619,16 @@ bool MediaDescription::ParsingMediaLine(char type, std::string content)
 
 				auto value = match.GetGroupAt(1).GetValue();
 				uint8_t id = 0;
-				if (value.IndexOf("/") == -1)
+				Direction extmap_dir = Direction::Unknown;
+				if (ParseExtmapIdAndDirection(value, id, extmap_dir) == false)
 				{
-					id = ov::Converter::ToUInt32(value.CStr());
-				}
-				else
-				{
-					id = ov::Converter::ToUInt32(value.Left(value.IndexOf("/")).CStr());
+					break;
 				}
 
 				AddExtmap(
 					id,
-					match.GetGroupAt(2).GetValue());
+					match.GetGroupAt(2).GetValue(),
+					extmap_dir);
 			}
 			else if (content == "bundle-only")
 			{
@@ -1106,9 +1124,78 @@ std::optional<ov::String> MediaDescription::GetCname() const
 	return _cname;
 }
 
-void MediaDescription::AddExtmap(uint8_t id, ov::String attribute)
+const char *MediaDescription::DirectionToString(Direction direction)
+{
+	switch (direction)
+	{
+		case Direction::SendRecv:
+			return "sendrecv";
+		case Direction::RecvOnly:
+			return "recvonly";
+		case Direction::SendOnly:
+			return "sendonly";
+		case Direction::Inactive:
+			return "inactive";
+		default:
+			return "";
+	}
+}
+
+bool MediaDescription::ParseExtmapIdAndDirection(const ov::String &value, uint8_t &id, Direction &direction)
+{
+	direction = Direction::Unknown;
+	ov::String id_str = value;
+	auto slash_pos = value.IndexOf("/");
+	if (slash_pos != -1)
+	{
+		id_str = value.Left(slash_pos);
+		auto dir_str = value.Substring(slash_pos + 1).LowerCaseString();
+		if (dir_str == "sendrecv")
+		{
+			direction = Direction::SendRecv;
+		}
+		else if (dir_str == "recvonly")
+		{
+			direction = Direction::RecvOnly;
+		}
+		else if (dir_str == "sendonly")
+		{
+			direction = Direction::SendOnly;
+		}
+		else if (dir_str == "inactive")
+		{
+			direction = Direction::Inactive;
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	if (id_str.IsEmpty())
+	{
+		return false;
+	}
+	uint32_t parsed_id = ov::Converter::ToUInt32(id_str.CStr());
+	if (parsed_id == 0 || parsed_id > 255)
+	{
+		return false;
+	}
+	id = static_cast<uint8_t>(parsed_id);
+	return true;
+}
+
+void MediaDescription::AddExtmap(uint8_t id, ov::String attribute, Direction direction)
 {
 	_extmap[id] = attribute;
+	if (direction != Direction::Unknown)
+	{
+		_extmap_direction[id] = direction;
+	}
+	else
+	{
+		_extmap_direction.erase(id);
+	}
 }
 
 std::map<uint8_t, ov::String> MediaDescription::GetExtmap() const
@@ -1125,6 +1212,30 @@ ov::String MediaDescription::GetExtmapItem(uint8_t id) const
 	return _extmap.at(id);
 }
 
+MediaDescription::Direction MediaDescription::GetExtmapDirection(uint8_t id) const
+{
+	auto it = _extmap_direction.find(id);
+	if (it == _extmap_direction.end())
+	{
+		return Direction::Unknown;
+	}
+	return it->second;
+}
+
+MediaDescription::Direction MediaDescription::GetEffectiveExtmapDirection(uint8_t id) const
+{
+	auto dir = GetExtmapDirection(id);
+	if (dir != Direction::Unknown)
+	{
+		return dir;
+	}
+	if (_direction != Direction::Unknown)
+	{
+		return _direction;
+	}
+	return Direction::SendRecv;
+}
+
 bool MediaDescription::FindExtmapItem(const ov::String &keyword, uint8_t &id, ov::String &uri) const
 {
 	for (auto const &extmap : _extmap)
@@ -1136,6 +1247,25 @@ bool MediaDescription::FindExtmapItem(const ov::String &keyword, uint8_t &id, ov
 		{
 			id = tmp_id;
 			uri = tmp_uri;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool MediaDescription::FindExtmapExact(const ov::String &exact_uri, uint8_t &id, ov::String &uri, Direction *effective_direction) const
+{
+	for (auto const &extmap : _extmap)
+	{
+		if (extmap.second == exact_uri)
+		{
+			id = extmap.first;
+			uri = extmap.second;
+			if (effective_direction != nullptr)
+			{
+				*effective_direction = GetEffectiveExtmapDirection(extmap.first);
+			}
 			return true;
 		}
 	}

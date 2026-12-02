@@ -138,11 +138,17 @@ public:
 	std::optional<uint32_t> GetRtxSsrc() const;
 	std::optional<ov::String> GetCname() const;
 
-	// a=extmap:1 urn:ietf:params:rtp-hdrext:framemarking
-	void AddExtmap(uint8_t id, ov::String attribute);
+	// a=extmap:1[/direction] urn:ietf:params:rtp-hdrext:framemarking
+	void AddExtmap(uint8_t id, ov::String attribute, Direction direction = Direction::Unknown);
 	std::map<uint8_t, ov::String> GetExtmap() const;
 	ov::String GetExtmapItem(uint8_t id) const;
+	Direction GetExtmapDirection(uint8_t id) const;
+	Direction GetEffectiveExtmapDirection(uint8_t id) const;
 	bool FindExtmapItem(const ov::String &keyword, uint8_t &id, ov::String &uri) const;
+	bool FindExtmapExact(const ov::String &exact_uri, uint8_t &id, ov::String &uri, Direction *effective_direction = nullptr) const;
+
+	static bool ParseExtmapIdAndDirection(const ov::String &value, uint8_t &id, Direction &direction);
+	static const char *DirectionToString(Direction direction);
 
 private:
 	bool UpdateData(ov::String &sdp) override;
@@ -176,6 +182,7 @@ private:
 	std::optional<uint32_t> _rtx_ssrc;
 	
 	std::map<uint8_t, ov::String> _extmap;
+	std::map<uint8_t, Direction> _extmap_direction;
 
 	std::vector<std::shared_ptr<PayloadAttr>> _payload_list;
 	std::vector<std::shared_ptr<RidAttr>> _rid_list;

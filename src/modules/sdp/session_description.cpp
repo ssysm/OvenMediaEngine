@@ -103,6 +103,20 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 
 	sdp += common_attr_text;
 
+	// Session-level extmap
+	for (const auto &[id, attribute] : _extmap)
+	{
+		auto dir = GetExtmapDirection(id);
+		if (dir != MediaDescription::Direction::Unknown)
+		{
+			sdp.AppendFormat("a=extmap:%d/%s %s\r\n", id, MediaDescription::DirectionToString(dir), attribute.CStr());
+		}
+		else
+		{
+			sdp.AppendFormat("a=extmap:%d %s\r\n", id, attribute.CStr());
+		}
+	}
+
 	// Media
 	for(auto &media_description : _media_list)
 	{
@@ -389,6 +403,19 @@ bool SessionDescription::ParsingSessionLine(char type, std::string content)
 
 				_range = match.GetGroupAt(1).GetValue();
 			}
+			else if(content.compare(0, OV_COUNTOF("extmap:") - 1, "extmap:") == 0)
+			{
+				auto match = SDPRegexPattern::GetInstance()->MatchExtmap(content.c_str());
+				if (match.GetGroupCount() >= 2 + 1)
+				{
+					uint8_t id = 0;
+					MediaDescription::Direction extmap_dir = MediaDescription::Direction::Unknown;
+					if (MediaDescription::ParseExtmapIdAndDirection(match.GetGroupAt(1).GetValue(), id, extmap_dir))
+					{
+						AddExtmap(id, match.GetGroupAt(2).GetValue(), extmap_dir);
+					}
+				}
+			}
 			else if(ParsingCommonAttrLine(type, content))
 			{
 				// Nothing to do
@@ -531,6 +558,87 @@ ov::String SessionDescription::GetRange()
 }
 
 // m=video 9 UDP/TLS/RTP/SAVPF 97
+void SessionDescription::AddExtmap(uint8_t id, ov::String attribute, MediaDescription::Direction direction)
+{
+	_extmap[id] = attribute;
+	if (direction != MediaDescription::Direction::Unknown)
+	{
+		_extmap_direction[id] = direction;
+	}
+	else
+	{
+		_extmap_direction.erase(id);
+	}
+}
+
+std::map<uint8_t, ov::String> SessionDescription::GetExtmap() const
+{
+	return _extmap;
+}
+
+MediaDescription::Direction SessionDescription::GetExtmapDirection(uint8_t id) const
+{
+	auto it = _extmap_direction.find(id);
+	if (it == _extmap_direction.end())
+	{
+		return MediaDescription::Direction::Unknown;
+	}
+	return it->second;
+}
+
+bool SessionDescription::FindExtmapExact(const ov::String &exact_uri, uint8_t &id, ov::String &uri, MediaDescription::Direction *direction) const
+{
+	for (const auto &extmap : _extmap)
+	{
+		if (extmap.second == exact_uri)
+		{
+			id = extmap.first;
+			uri = extmap.second;
+			if (direction != nullptr)
+			{
+				*direction = GetExtmapDirection(extmap.first);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+bool SessionDescription::FindExtmapExactForMedia(const std::shared_ptr<const MediaDescription> &media_desc,
+												 const ov::String &exact_uri,
+												 uint8_t &id,
+												 ov::String &uri,
+												 MediaDescription::Direction *effective_direction) const
+{
+	if (media_desc != nullptr && media_desc->FindExtmapExact(exact_uri, id, uri, effective_direction))
+	{
+		return true;
+	}
+
+	MediaDescription::Direction session_dir = MediaDescription::Direction::Unknown;
+	if (FindExtmapExact(exact_uri, id, uri, &session_dir))
+	{
+		if (effective_direction != nullptr)
+		{
+			if (session_dir != MediaDescription::Direction::Unknown)
+			{
+				*effective_direction = session_dir;
+			}
+			else if (media_desc != nullptr && media_desc->GetDirection() != MediaDescription::Direction::Unknown)
+			{
+				*effective_direction = media_desc->GetDirection();
+			}
+			else
+			{
+				*effective_direction = MediaDescription::Direction::SendRecv;
+			}
+		}
+		return true;
+	}
+
+	return false;
+}
+
 void SessionDescription::AddMedia(const std::shared_ptr<const MediaDescription> &media)
 {
 	if(media != nullptr)

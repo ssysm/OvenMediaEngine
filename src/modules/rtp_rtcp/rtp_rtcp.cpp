@@ -74,6 +74,15 @@ bool RtpRtcp::AddRtpReceiver(const std::shared_ptr<MediaTrack> &track, const Rtp
 			case cmn::BitstreamFormat::AV1_RTP_AOM:
 			{
 				auto buf = std::make_shared<RtpFrameJitterBuffer>();
+				// Report frames the jitter buffer gives up on (both with and without NACK/RTX)
+				// so the owner can trigger a rate-limited PLI. _observer is only reset under
+				// the exclusive state lock, which the receive path holds shared during delivery.
+				buf->SetOnFrameDiscarded([this, track_id](bool keyframe_arriving) {
+					if (_observer != nullptr)
+					{
+						_observer->OnRtpFrameDiscarded(track_id, keyframe_arriving);
+					}
+				});
 				_rtp_frame_jitter_buffers[track_id] = buf;
 				break;
 			}
@@ -326,21 +335,8 @@ RtpRtcp::RtxResult RtpRtcp::TryUnwrapRtx(std::shared_ptr<RtpPacket> &packet)
 	auto unpacked = RtxRtpPacket::Unpack(*packet, original_pt, media_ssrc);
 	if (unpacked == nullptr)
 	{
-		// Padding-only RTX probe; still report to transport-cc so the
-		// sender sees an ack for the wire sequence number.
+		// Padding-only RTX probe; wire TWCC accounting already ran at ingress in OnRtpReceived.
 		logtt("Drop padding-only RTX ssrc(%u) pt(%u)", rtx_ssrc, packet->PayloadType());
-		if (_transport_cc_feedback_enabled)
-		{
-			std::shared_ptr<RtcpTransportCcFeedbackGenerator> generator;
-			{
-				std::shared_lock<std::shared_mutex> lock(_transport_cc_generator_lock);
-				generator = _transport_cc_generator;
-			}
-			if (generator != nullptr)
-			{
-				generator->AddReceivedRtpPacket(packet);
-			}
-		}
 		return RtxResult::Drop;
 	}
 
@@ -450,16 +446,7 @@ bool RtpRtcp::EnableNack(uint32_t track_id, uint32_t media_ssrc, uint32_t max_ho
 			if (!gen) return std::nullopt;
 			return gen->GetFirstObservedSeq();
 		});
-		// Report frames the buffer gives up on so the owner can decide whether
-		// to ask the sender for a keyframe. The buffer is owned by this object,
-		// and _observer is only reset under the exclusive state lock, which the
-		// receive path holds shared while the callback runs.
-		buf_it->second->SetOnFrameDiscarded([this, track_id](bool keyframe_arriving) {
-			if (_observer != nullptr)
-			{
-				_observer->OnRtpFrameDiscarded(track_id, keyframe_arriving);
-			}
-		});
+		// OnFrameDiscarded is already wired unconditionally in AddRtpReceiver.
 	}
 
 	logti("EnableNack track(%u) ssrc(%u) hold(%ums)", track_id, media_ssrc, max_hold_ms);
@@ -499,9 +486,10 @@ bool RtpRtcp::IsTransportCcFeedbackEnabled() const
 	return _transport_cc_feedback_enabled;
 }
 
-bool RtpRtcp::EnableTransportCcFeedback(uint8_t extension_id)
+bool RtpRtcp::EnableTransportCcFeedback(uint8_t extension_id, uint32_t feedback_interval_ms)
 {
 	_transport_cc_feedback_extension_id = extension_id;
+	_transport_cc_feedback_interval_ms = feedback_interval_ms;
 	_transport_cc_feedback_enabled = true;
 
 	return true;
@@ -662,7 +650,7 @@ std::shared_ptr<MediaTrack> RtpRtcp::GetTrack(uint32_t track_id) const
 	return it->second;
 }
 
-std::shared_ptr<RtpFrameJitterBuffer> RtpRtcp::GetJitterBuffer(uint32_t track_id)
+std::shared_ptr<RtpFrameJitterBuffer> RtpRtcp::GetJitterBuffer(uint32_t track_id) const
 {
 	std::shared_lock<std::shared_mutex> lock(_track_info_lock);
 	auto it = _rtp_frame_jitter_buffers.find(track_id);
@@ -673,7 +661,7 @@ std::shared_ptr<RtpFrameJitterBuffer> RtpRtcp::GetJitterBuffer(uint32_t track_id
 	return it->second;
 }
 
-std::shared_ptr<RtpMinimalJitterBuffer> RtpRtcp::GetMinimalJitterBuffer(uint32_t track_id)
+std::shared_ptr<RtpMinimalJitterBuffer> RtpRtcp::GetMinimalJitterBuffer(uint32_t track_id) const
 {
 	std::shared_lock<std::shared_mutex> lock(_track_info_lock);
 	auto it = _rtp_minimal_jitter_buffers.find(track_id);
@@ -682,6 +670,34 @@ std::shared_ptr<RtpMinimalJitterBuffer> RtpRtcp::GetMinimalJitterBuffer(uint32_t
 		return nullptr;
 	}
 	return it->second;
+}
+
+bool RtpRtcp::SetNonNackJitterBufferDeadlines(uint32_t track_id, uint32_t non_nack_hold_ms, uint32_t reorder_window_ms)
+{
+	auto buf = GetJitterBuffer(track_id);
+	if (buf == nullptr)
+	{
+		return false;
+	}
+	buf->SetNonNackHoldMs(non_nack_hold_ms);
+	buf->SetReorderWindowMs(reorder_window_ms);
+	return true;
+}
+
+std::optional<uint32_t> RtpRtcp::GetMediaSsrc(uint32_t track_id) const
+{
+	auto stat = FindReceiveStatistics(track_id);
+	if (stat == nullptr)
+	{
+		return std::nullopt;
+	}
+	return stat->GetMediaSSRC();
+}
+
+bool RtpRtcp::HasBufferedKeyframe(uint32_t track_id) const
+{
+	auto buf = GetJitterBuffer(track_id);
+	return (buf != nullptr) ? buf->HasKeyframe() : false;
 }
 
 std::shared_ptr<RtpReceiveStatistics> RtpRtcp::GetOrCreateReceiveStatistics(uint32_t track_id, uint32_t ssrc, uint32_t clock_rate)
@@ -710,7 +726,7 @@ std::shared_ptr<RtpReceiveStatistics> RtpRtcp::FindReceiveStatistics(uint32_t tr
 	return it->second;
 }
 
-std::shared_ptr<RtcpPacket> RtpRtcp::GenerateTransportCcFeedbackIfNeeded(const std::shared_ptr<RtpPacket> &packet, uint32_t receiver_ssrc, bool is_video, bool marker)
+std::shared_ptr<RtcpTransportCcFeedbackGenerator> RtpRtcp::GetOrCreateTransportCcGenerator(uint32_t receiver_ssrc)
 {
 	std::shared_ptr<RtcpTransportCcFeedbackGenerator> generator;
 	{
@@ -720,24 +736,76 @@ std::shared_ptr<RtcpPacket> RtpRtcp::GenerateTransportCcFeedbackIfNeeded(const s
 	}
 	if (generator == nullptr)
 	{
-		// First packet: take the exclusive lock and create, re-checking in case
-		// another thread won the race. Receiver SSRC is unknown, so reuse the
-		// first track's RR ssrc (wide sequence means media ssrc may not be unique).
 		std::lock_guard<std::shared_mutex> lock(_transport_cc_generator_lock);
 		if (_transport_cc_generator == nullptr)
 		{
-			_transport_cc_generator = std::make_shared<RtcpTransportCcFeedbackGenerator>(_transport_cc_feedback_extension_id.load(), receiver_ssrc);
+			uint32_t sender_ssrc = (receiver_ssrc != 0) ? receiver_ssrc : ov::Random::GenerateUInt32();
+			_transport_cc_generator = std::make_shared<RtcpTransportCcFeedbackGenerator>(_transport_cc_feedback_extension_id.load(), sender_ssrc);
 		}
 		generator = _transport_cc_generator;
 	}
+	return generator;
+}
 
-	generator->AddReceivedRtpPacket(packet);
-
-	if (_video_receiver_enabled ? (is_video && marker) : true)
+void RtpRtcp::RecordAndFlushTransportCcFeedback(const std::shared_ptr<RtpPacket> &packet, uint32_t receiver_ssrc,
+												std::chrono::steady_clock::time_point arrival_time)
+{
+	auto generator = GetOrCreateTransportCcGenerator(receiver_ssrc);
+	if (generator == nullptr)
 	{
-		return generator->GenerateTransportCcMessageIfElapsed(TRANSPORT_CC_CYCLE_MS);
+		return;
 	}
-	return nullptr;
+
+	generator->AddReceivedRtpPacket(packet, arrival_time);
+	FlushTransportCcFeedbackIfDue(arrival_time);
+}
+
+void RtpRtcp::FlushTransportCcFeedbackIfDue(std::chrono::steady_clock::time_point now)
+{
+	if (_transport_cc_feedback_enabled.load(std::memory_order_relaxed) == false)
+	{
+		return;
+	}
+
+	std::shared_ptr<RtcpTransportCcFeedbackGenerator> generator;
+	{
+		std::shared_lock<std::shared_mutex> lock(_transport_cc_generator_lock);
+		generator = _transport_cc_generator;
+	}
+	if (generator == nullptr || generator->HasPendingFeedback() == false)
+	{
+		return;
+	}
+
+	uint32_t interval_ms = _transport_cc_feedback_interval_ms.load(std::memory_order_relaxed);
+	ov::LockGuard<ov::Mutex> writer_lock(_twcc_feedback_writer_lock);
+
+	while (auto feedback = generator->GenerateTransportCcMessageIfElapsed(interval_ms, now))
+	{
+		SetLastSentRtcpPacket(feedback);
+		if (_rtcp_reduced_size.load(std::memory_order_relaxed))
+		{
+			SendDataToNextNode(NodeType::Rtcp, feedback->GetData());
+		}
+		else
+		{
+			// RFC 3550 compound RTCP: minimal empty RR (RC=0) followed by TWCC feedback last.
+			auto rr = std::make_shared<ReceiverReport>();
+			rr->SetSenderSsrc(generator->GetSenderSsrc());
+			auto rr_packet = std::make_shared<RtcpPacket>();
+			if (rr_packet->Build(rr) && rr_packet->GetData() != nullptr)
+			{
+				auto compound = std::make_shared<ov::Data>(rr_packet->GetData()->GetLength() + feedback->GetData()->GetLength());
+				compound->Append(rr_packet->GetData());
+				compound->Append(feedback->GetData());
+				SendDataToNextNode(NodeType::Rtcp, compound);
+			}
+			else
+			{
+				SendDataToNextNode(NodeType::Rtcp, feedback->GetData());
+			}
+		}
+	}
 }
 
 void RtpRtcp::SetLastSentRtpPacket(const std::shared_ptr<RtpPacket> &packet)
@@ -891,6 +959,24 @@ void RtpRtcp::DeliverFrames(uint32_t track_id, const std::shared_ptr<RtpFrameJit
 	}
 }
 
+void RtpRtcp::ServiceTrackDeadlines(uint32_t track_id, const std::shared_ptr<RtpFrameJitterBuffer> &jitter_buffer)
+{
+	bool has_frames = jitter_buffer->HasFrames();
+	auto nack_it = _nack_generators.find(track_id);
+	if (nack_it != _nack_generators.end() && nack_it->second->HasPending())
+	{
+		if (has_frames == false)
+		{
+			nack_it->second->DropPendingOlderThan(nack_it->second->GetHoldMs());
+		}
+		FlushNackIfDue(track_id, nack_it->second);
+	}
+	if (has_frames)
+	{
+		DeliverFrames(track_id, jitter_buffer);
+	}
+}
+
 void RtpRtcp::TickOtherTracks(uint32_t arriving_track_id)
 {
 	auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -900,36 +986,81 @@ void RtpRtcp::TickOtherTracks(uint32_t arriving_track_id)
 		return;
 	}
 
-	for (const auto &[track_id, generator] : _nack_generators)
+	std::vector<std::pair<uint32_t, std::shared_ptr<RtpFrameJitterBuffer>>> buffers;
 	{
-		if (track_id == arriving_track_id)
+		std::shared_lock<std::shared_mutex> lock(_track_info_lock);
+		buffers.reserve(_rtp_frame_jitter_buffers.size());
+		for (const auto &[track_id, buf] : _rtp_frame_jitter_buffers)
 		{
-			continue;
-		}
-		auto buf_it = _rtp_frame_jitter_buffers.find(track_id);
-		if (buf_it == _rtp_frame_jitter_buffers.end())
-		{
-			continue;
-		}
-		bool has_frames = buf_it->second->HasFrames();
-		if (generator->HasPending())
-		{
-			if (has_frames == false)
+			if (track_id != arriving_track_id)
 			{
-				generator->DropPendingOlderThan(generator->GetHoldMs());
+				buffers.emplace_back(track_id, buf);
 			}
-			FlushNackIfDue(track_id, generator);
 		}
-		if (has_frames)
+	}
+
+	for (const auto &[track_id, buf] : buffers)
+	{
+		ServiceTrackDeadlines(track_id, buf);
+	}
+}
+
+void RtpRtcp::OnPeriodicTick(std::chrono::steady_clock::time_point now)
+{
+	std::shared_lock<std::shared_mutex> state_lock(_state_lock);
+	if (GetNodeState() != ov::Node::NodeState::Started)
+	{
+		return;
+	}
+
+	FlushTransportCcFeedbackIfDue(now);
+
+	std::vector<std::pair<uint32_t, std::shared_ptr<RtpFrameJitterBuffer>>> buffers;
+	{
+		std::shared_lock<std::shared_mutex> lock(_track_info_lock);
+		buffers.reserve(_rtp_frame_jitter_buffers.size());
+		for (const auto &[track_id, buf] : _rtp_frame_jitter_buffers)
 		{
-			DeliverFrames(track_id, buf_it->second);
+			buffers.emplace_back(track_id, buf);
+		}
+	}
+
+	if (buffers.empty() == false)
+	{
+		ov::LockGuard<ov::Mutex> receive_lock(_receive_lock);
+		for (const auto &[track_id, buf] : buffers)
+		{
+			ServiceTrackDeadlines(track_id, buf);
 		}
 	}
 }
 
 bool RtpRtcp::OnRtpReceived(NodeType from_node, const std::shared_ptr<const ov::Data> &data)
 {
+	// Capture monotonic ingress timestamp before parsing, locking, or media work.
+	const auto arrival_time = std::chrono::steady_clock::now();
+
 	auto packet = std::make_shared<RtpPacket>(data);
+	if (packet->IsAvailable() == false)
+	{
+		logtw("Drop malformed RTP packet size(%zu)", data != nullptr ? data->GetLength() : 0);
+		return false;
+	}
+
+	// Account for all valid wire RTP packets (including early RTX and padding probes)
+	// before RTX unwrapping or media-delivery drops.
+	if (_transport_cc_feedback_enabled.load(std::memory_order_relaxed))
+	{
+		uint32_t receiver_ssrc = 0;
+		if (auto tid_opt = GetTrackId(packet->Ssrc()); tid_opt.has_value())
+		{
+			if (auto s = FindReceiveStatistics(tid_opt.value()); s != nullptr)
+			{
+				receiver_ssrc = s->GetReceiverSSRC();
+			}
+		}
+		RecordAndFlushTransportCcFeedback(packet, receiver_ssrc, arrival_time);
+	}
 
 	auto rtx_result = TryUnwrapRtx(packet);
 	if (rtx_result == RtxResult::Drop)
@@ -1032,18 +1163,6 @@ bool RtpRtcp::OnRtpReceived(NodeType from_node, const std::shared_ptr<const ov::
 		}
 	}
 
-	// For Transport-wide CC feedback
-	if (_transport_cc_feedback_enabled == true)
-	{
-		auto feedback = GenerateTransportCcFeedbackIfNeeded(packet, stat->GetReceiverSSRC(),
-														   track->GetMediaType() == cmn::MediaType::Video, packet->Marker() == true);
-		if (feedback != nullptr)
-		{
-			SetLastSentRtcpPacket(feedback);
-			SendDataToNextNode(NodeType::Rtcp, feedback->GetData());
-		}
-	}
-
 	// Frame: H264/H265/VP8 reassemble into a frame. Minimal: Opus/AAC pass per-packet.
 	enum class JitterBufferKind { None, Frame, Minimal };
 	JitterBufferKind jitter_buffer_kind = JitterBufferKind::None;
@@ -1099,6 +1218,10 @@ bool RtpRtcp::OnRtpReceived(NodeType from_node, const std::shared_ptr<const ov::
 					  static_cast<int>(track->GetCodecId()), sz,
 					  sz > 0 ? pl[0] : 0, sz > 1 ? pl[1] : 0,
 					  sz > 2 ? pl[2] : 0, sz > 3 ? pl[3] : 0);
+				if (_observer != nullptr)
+				{
+					_observer->OnRtpFrameDiscarded(track_id, jitter_buffer->HasKeyframe());
+				}
 				return false;
 			}
 
@@ -1189,7 +1312,10 @@ bool RtpRtcp::OnRtcpReceived(NodeType from_node, const std::shared_ptr<const ov:
 			_observer->OnRtcpReceived(info);
 		}
 	}
-	
+
+	// Also flush any due TWCC feedback on incoming RTCP traffic (e.g. SR) when RTP has paused.
+	FlushTransportCcFeedbackIfDue(std::chrono::steady_clock::now());
+
 	return true;
 }
 

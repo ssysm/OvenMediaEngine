@@ -87,14 +87,32 @@ public:
 	// Real frames stay far below it, a 4K keyframe at 50 Mbps is under 4000
 	// packets. Past it the incomplete head frame is given up.
 	static constexpr size_t MAX_PACKETS = 32767;
+	// Default progress-based deadline (ms) for discarding an incomplete head frame
+	// when NACK/RTX is disabled and no later complete frame arrives.
+	static constexpr uint32_t DEFAULT_NON_NACK_HOLD_MS = 200;
+	// Default bounded reorder window (ms) before treating an inter-frame sequence
+	// gap (when NACK/RTX is disabled) as an unrecoverable lost frame.
+	static constexpr uint32_t DEFAULT_REORDER_WINDOW_MS = 20;
 
 	bool InsertPacket(const std::shared_ptr<RtpPacket> &packet);
 	bool IsEmpty();
 	// True while any frame is buffered, readable without the lock so a
 	// session tick can skip idle tracks
 	bool HasFrames() const { return _has_frames.load(std::memory_order_relaxed); }
+	bool HasKeyframe() const;
 	bool HasAvailableFrame();
 	std::shared_ptr<RtpFrame> PopAvailableFrame();
+
+	void SetNonNackHoldMs(uint32_t hold_ms)
+	{
+		ov::LockGuard<ov::Mutex> lock(_lock);
+		_non_nack_hold_ms = hold_ms;
+	}
+	void SetReorderWindowMs(uint32_t window_ms)
+	{
+		ov::LockGuard<ov::Mutex> lock(_lock);
+		_reorder_window_ms = window_ms;
+	}
 
 	// An incomplete head frame is discarded once no new packet of it has
 	// arrived for hold_ms_provider() milliseconds, so a frame that is still
@@ -138,15 +156,19 @@ public:
 	// decision.
 	void SetOnFrameDiscarded(std::function<void(bool keyframe_arriving)> callback)
 	{
+		ov::LockGuard<ov::Mutex> lock(_lock);
 		_on_frame_discarded = std::move(callback);
 	}
 
 private:
 	using FrameMap = std::map<uint64_t, std::shared_ptr<RtpFrame>>;
 
+	static void DispatchDiscardNotifications(const std::function<void(bool)> &callback,
+											 const std::vector<bool> &notifications);
+
 	// Non-locking core shared by HasAvailableFrame() and PopAvailableFrame()
-	bool HasAvailableFrameInternal() OV_REQUIRES(_lock);
-	void BurnOutExpiredFrames() OV_REQUIRES(_lock);
+	bool HasAvailableFrameInternal(std::vector<bool> &discard_notifications) OV_REQUIRES(_lock);
+	void BurnOutExpiredFrames(std::vector<bool> &discard_notifications) OV_REQUIRES(_lock);
 	uint64_t GetExtentedTimestamp(uint32_t timestamp) OV_REQUIRES(_lock);
 	uint32_t CurrentHoldMs() OV_REQUIRES(_lock);
 	void AdvanceProcessedSeq(RtpFrame &frame) OV_REQUIRES(_lock);
@@ -154,11 +176,10 @@ private:
 	// discarded): advances the processed timestamp/seq watermarks. Caller
 	// still has to erase the frame from `_rtp_frames`.
 	void MarkFrameProcessed(uint64_t extended_timestamp, RtpFrame &frame) OV_REQUIRES(_lock);
-	void NotifyFrameDiscarded() OV_REQUIRES(_lock);
 	bool IsBeyondRepair(const RtpFrame &frame) OV_REQUIRES(_lock);
 	// Takes a frame out of the buffer (emitted or discarded) and returns the next iterator
-	FrameMap::iterator RemoveFrame(FrameMap::iterator it) OV_REQUIRES(_lock);
-	void EnforcePacketBudget() OV_REQUIRES(_lock);
+	FrameMap::iterator RemoveFrame(FrameMap::iterator it, bool was_discarded) OV_REQUIRES(_lock);
+	void EnforcePacketBudget(std::vector<bool> &discard_notifications) OV_REQUIRES(_lock);
 
 	uint32_t _last_timestamp OV_GUARDED_BY(_lock) = 0;
 	uint32_t _timestamp_cycle OV_GUARDED_BY(_lock) = 0;
@@ -167,10 +188,17 @@ private:
 	std::function<void(uint16_t)> _on_processed_seq_advance;
 	std::function<std::optional<uint16_t>()> _lowest_pending_seq_provider;
 	std::function<std::optional<uint16_t>()> _first_observed_seq_provider;
-	std::function<void(bool keyframe_arriving)> _on_frame_discarded;
+	std::function<void(bool keyframe_arriving)> _on_frame_discarded OV_GUARDED_BY(_lock);
+
+	uint32_t _non_nack_hold_ms OV_GUARDED_BY(_lock) = DEFAULT_NON_NACK_HOLD_MS;
+	uint32_t _reorder_window_ms OV_GUARDED_BY(_lock) = DEFAULT_REORDER_WINDOW_MS;
 
 	bool _has_processed_seq OV_GUARDED_BY(_lock) = false;
+	bool _last_processed_was_discard OV_GUARDED_BY(_lock) = false;
 	uint16_t _last_processed_max_seq OV_GUARDED_BY(_lock) = 0;
+
+	bool _has_gap_notified_timestamp OV_GUARDED_BY(_lock) = false;
+	uint64_t _last_gap_notified_timestamp OV_GUARDED_BY(_lock) = 0;
 
 	// Highest extended timestamp already emitted or dropped. Rejects packets
 	// for an older timestamp (typical for late RTX after a frame has been

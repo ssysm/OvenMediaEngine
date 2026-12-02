@@ -104,8 +104,18 @@ namespace pvd
 		bool OnDataReceivedFromNextNode(NodeType from_node, const std::shared_ptr<const ov::Data> &data) override;
 
 		void SetOvenCapabilities(const ov::String &capabilities);
+		// Periodic maintenance tick driven by WebRTCProvider: flushes due TWCC
+		// feedback, services idle video jitter buffer deadlines, and retries
+		// any rate-limited PLI recovery once cooldown expires.
+		void OnPeriodicTick();
 
 	private:
+		struct VideoTrackFeedbackCaps
+		{
+			bool pli_enabled = false;
+			bool fir_enabled = false;
+		};
+
 		bool CreateChannel(const std::shared_ptr<const MediaDescription> &local_media_desc, 
 							const std::shared_ptr<const MediaDescription> &remote_media_desc,
 							const std::shared_ptr<const RidAttr> &rid_attr, /* Optional / can be nullptr */
@@ -117,15 +127,21 @@ namespace pvd
 
 		void OnFrame(const std::shared_ptr<const MediaTrack> &track, const std::shared_ptr<MediaPacket> &media_packet);
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
+		VideoTrackFeedbackCaps GetTrackFeedbackCaps(uint32_t track_id) const;
+		uint32_t ResolveFeedbackTargetKey(uint32_t track_id) const;
 
-		ov::StopWatch _fir_timer;
 		int _fir_interval = 3000; // ms
-		// Decides whether a frame the jitter buffer gave up on gets a PLI
+		int _pli_min_interval_ms = 1000; // ms; 0 disables adaptive loss-triggered PLI
+		// Decides whether a frame the receiver gave up on gets a PLI or periodic FIR
 		KeyframeRequestGate _keyframe_request_gate;
+		std::unordered_map<uint32_t, VideoTrackFeedbackCaps> _track_fb_caps;
+		mutable std::mutex _track_fb_caps_lock;
 		// Jitter buffer hold for NACK recovery (MaxHoldMs). Read from the
 		// provider config at construction, since the stream is not attached to
 		// its application yet when the channels are created.
 		uint32_t _nack_hold_ms = RtpNackGenerator::HOLD_MS_DEFAULT;
+		bool _transport_cc_enabled = true;
+		uint32_t _transport_cc_feedback_interval_ms = 100;
 
 		ov::String _session_key;
 

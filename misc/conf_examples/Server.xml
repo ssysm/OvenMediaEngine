@@ -498,6 +498,13 @@
 						<RTSPPull />
 						<WebRTC>
 							<Timeout>30000</Timeout>
+							<!--
+							<PliMinIntervalMs>1000</PliMinIntervalMs>
+							<TransportCc>
+								<Enable>true</Enable>
+								<FeedbackIntervalMs>100</FeedbackIntervalMs>
+							</TransportCc>
+							-->
 							<CrossDomains>
 								<Url>*</Url>
 							</CrossDomains>

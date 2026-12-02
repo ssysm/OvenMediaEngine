@@ -79,7 +79,7 @@ public:
 
 	bool HasPadding() const override
 	{
-		return false;
+		return _has_padding;
 	}
 	
 	// Common Feedback
@@ -92,6 +92,7 @@ public:
 	uint16_t GetBaseSequenceNumber() const {return _base_sequence_number;}
 	int32_t GetReferenceTime() const {return _reference_time;}
 	uint16_t GetPacketStatusCount() const {return _packet_status_count;}
+	uint8_t GetFeedbackPacketCount() const {return _fb_packet_count;}
 
 	// Setter
 	void SetBaseSequenceNumber(uint16_t base_sequence_number)

@@ -86,7 +86,8 @@ ov::String RtpPacket::Dump()
 
 bool RtpPacket::Parse(const std::shared_ptr<const ov::Data> &data)
 {
-	if(data->GetLength() < FIXED_HEADER_SIZE)
+	_extensions.clear();
+	if(data == nullptr || data->GetLength() < FIXED_HEADER_SIZE)
 	{
 		// Wrong data
 		return false;
@@ -123,6 +124,11 @@ bool RtpPacket::Parse(const std::shared_ptr<const ov::Data> &data)
 
 	//TODO(Getroot): Parse CSRC
 	_payload_offset = FIXED_HEADER_SIZE + (_cc * 4);
+	if(_payload_offset > buffer_size)
+	{
+		return false;
+	}
+
 	if(_has_padding)
 	{
 		_padding_size = buffer[buffer_size -1];
@@ -160,47 +166,63 @@ bool RtpPacket::Parse(const std::shared_ptr<const ov::Data> &data)
 		}
 
 		uint16_t extension_profile = ByteReader<uint16_t>::ReadBigEndian(&buffer[_payload_offset]);
-		_extension_size = ByteReader<uint16_t>::ReadBigEndian(&buffer[_payload_offset + 2]) * 4;
+		_extension_size = static_cast<size_t>(ByteReader<uint16_t>::ReadBigEndian(&buffer[_payload_offset + 2])) * 4;
 
-		if(extension_offset + _extension_size > buffer_size)
+		if(_extension_size > buffer_size - extension_offset)
 		{
 			return false;
 		}
 
 		_payload_offset = extension_offset + _extension_size;
 
-		while(extension_offset < _payload_offset)
+		if(extension_profile == ONE_BYTE_EXTENSION_ID || (extension_profile & 0xFFF0) == 0x1000)
 		{
-			// Padding
-			if(buffer[extension_offset] == 0)
+			while(extension_offset < _payload_offset)
 			{
-				extension_offset ++;
-				continue;
+				// Padding
+				if(buffer[extension_offset] == 0)
+				{
+					extension_offset++;
+					continue;
+				}
+
+				uint8_t id = 0;
+				uint8_t len = 0;
+
+				// One Byte Header (RFC 8285 section 4.2)
+				if(extension_profile == ONE_BYTE_EXTENSION_ID)
+				{
+					auto header = buffer[extension_offset++];
+					id = header >> 4;
+					if(id == 0x0F)
+					{
+						// End of extensions marker (RFC 8285 section 4.2)
+						break;
+					}
+
+					// The 4-bit length is the number, minus one, of data bytes of this
+					// header extension element following the one-byte header.
+					len = (header & 0xF) + 1;
+				}
+				// Two Byte Header (RFC 8285 section 4.3)
+				else
+				{
+					if(_payload_offset - extension_offset < 2)
+					{
+						return false;
+					}
+					id = buffer[extension_offset++];
+					len = buffer[extension_offset++];
+				}
+
+				if(_payload_offset - extension_offset < len)
+				{
+					return false;
+				}
+
+				_extensions.emplace(id, ov::Data(&buffer[extension_offset], len, false));
+				extension_offset += len;
 			}
-
-			uint8_t id = 0;
-			uint8_t len = 0;
-
-			// One Byte Header
-			if(extension_profile == ONE_BYTE_EXTENSION_ID)
-			{
-				auto header = buffer[extension_offset++];
-				id = header >> 4;
-
-				// https://datatracker.ietf.org/doc/html/rfc8285#section-4.2
-				// The 4-bit length is the number, minus one, of data bytes of this
-   				// header extension element following the one-byte header.
-				len = (header & 0xF) + 1;
-			}
-			// Two Byte Header
-			else
-			{
-				id = buffer[extension_offset++];
-				len = buffer[extension_offset++];
-			}
-
-			_extensions.emplace(id, ov::Data(&buffer[extension_offset], len, false));
-			extension_offset += len;
 		}
 	}
 

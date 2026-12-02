@@ -96,11 +96,16 @@ Direct TCP ICE and TURN relay are connection-oriented. A single port accepts man
 <WebRTC>
     <Timeout>30000</Timeout>
     <FIRInterval>3000</FIRInterval>
+    <PliMinIntervalMs>1000</PliMinIntervalMs>
     <RtcpBasedTimestamp>false</RtcpBasedTimestamp>
     <Rtx>
         <Enable>true</Enable>
         <MaxHoldMs>600</MaxHoldMs>
     </Rtx>
+    <TransportCc>
+        <Enable>true</Enable>
+        <FeedbackIntervalMs>100</FeedbackIntervalMs>
+    </TransportCc>
     <StartBitrateHint>1000</StartBitrateHint>
     <CrossDomains>
         <Url>*</Url>
@@ -112,14 +117,16 @@ Direct TCP ICE and TURN relay are connection-oriented. A single port accepts man
 |---|---|
 | `Timeout` | Maximum duration (ms) to wait for an ICE Binding request/response before terminating the session. |
 | `FIRInterval` | Interval (ms) for sending a Full Intra Request (FIR) to force IDR frame generation. Set to `0` to disable. |
+| `PliMinIntervalMs` | Minimum interval (ms) between adaptive Picture Loss Indication (PLI) requests sent on unrecoverable video packet loss (e.g., jitter buffer discard after `MaxHoldMs` or depacketizer drop). Prevents PLI floods while enabling fast keyframe recovery on lossy uplinks. Default `1000`. Set to `0` to disable adaptive loss-triggered PLI. |
 | `RtcpBasedTimestamp` | `false` (default): each track's RTP timestamp starts from zero independently, no waiting for RTCP SR. `true`: RTCP Sender Reports synchronize A/V timestamps on a common clock. Use `true` only when the sender reliably sends RTCP SR; otherwise stream start may be delayed up to 5 seconds. |
 | `Rtx` | NACK + RTX retransmission for video. See [NACK + RTX](#nack--rtx) below. |
+| `TransportCc` | Receive-side Transport-Wide Congestion Control (TWCC) RTCP feedback (`PT=205, FMT=15`). See [Transport-CC](#transport-cc) below. |
 | `StartBitrateHint` | Put into the WHIP answer SDP as `x-google-start-bitrate`, on every video codec. A WebRTC sender that supports this parameter starts its bandwidth estimation from this value (kbps) instead of its own built-in start rate. Default `1000`. Set `0` to leave it out of the SDP. Not applied to the self-defined signaling offer. |
 | `CrossDomains` | Allowed domains for signaling requests (CORS). |
 
 #### NACK + RTX
 
-When `<Rtx><Enable>true</Enable></Rtx>` is set, OvenMediaEngine negotiates NACK feedback (RFC 4585) and RTX retransmission (RFC 4588) for every video codec in the SDP. On packet loss the receive-side jitter buffer asks the publisher to resend missing packets, recovering most short bursts of loss without forcing a keyframe. If a frame still cannot be completed within `MaxHoldMs` and the track has not received a keyframe within the last `FIRInterval` (or none at all, as when the very first keyframe is hit by loss), OvenMediaEngine asks the publisher for a new keyframe right away (PLI) instead of waiting for the next FIR, so the stream starts or recovers within about one round trip. A frame lost while a recent keyframe exists is left to the next FIR, which keeps the keyframe load on a constrained uplink unchanged. With `FIRInterval` set to `0` every unrecovered frame triggers such a request.
+When `<Rtx><Enable>true</Enable></Rtx>` is set, OvenMediaEngine negotiates NACK feedback (RFC 4585) and RTX retransmission (RFC 4588) for every video codec in the SDP. On packet loss the receive-side jitter buffer asks the publisher to resend missing packets, recovering most short bursts of loss without forcing a keyframe. If a frame still cannot be completed within `MaxHoldMs` (or a corrupt/incomplete video frame is dropped by the jitter buffer or depacketizer, regardless of whether RTX is enabled) and no keyframe is already arriving in the buffer, OvenMediaEngine sends a rate-limited PLI (at most once per `PliMinIntervalMs`) so the publisher produces a fresh keyframe quickly without flooding PLIs.
 
 ```xml
 <Rtx>
@@ -134,6 +141,22 @@ When `<Rtx><Enable>true</Enable></Rtx>` is set, OvenMediaEngine negotiates NACK 
 | `MaxHoldMs` | How long (ms) the jitter buffer keeps waiting for an incomplete frame after its most recent packet arrived before discarding it, so a large frame that is still arriving over a slow uplink is not cut short. Missing packets are re-requested about every 100 ms for as long as their frame is waiting, so a longer value allows more retransmission attempts on high-RTT paths at the cost of a longer one-off stall when a frame never recovers; it does not add steady-state delay. Default `600`. |
 
 Audio NACK is not negotiated. Lost audio packets are concealed by Opus' in-band FEC where available, otherwise dropped.
+
+#### Transport-CC
+
+Enabled by default. When `<TransportCc><Enable>true</Enable></TransportCc>` is active and the publisher offers `http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01` along with `a=rtcp-fb:<pt> transport-cc`, OvenMediaEngine negotiates TWCC in the SDP answer (preserving the offered extension ID), tracks incoming transport-wide sequence numbers and arrival timestamps across audio, video, and RTX probes, and periodically sends RTCP Transport-CC feedback (`PT=205, FMT=15`) back to the publisher so libwebrtc/OBS/Chrome senders can adapt their uplink bitrate to constrained networks.
+
+```xml
+<TransportCc>
+    <Enable>true</Enable>                      <!-- default: true -->
+    <FeedbackIntervalMs>100</FeedbackIntervalMs> <!-- default: 100 (10..5000) -->
+</TransportCc>
+```
+
+| Parameter | Description |
+|---|---|
+| `Enable` | Negotiate and send receive-side Transport-CC RTCP feedback. Enabled by default (`true`). |
+| `FeedbackIntervalMs` | Target interval (ms) between Transport-CC feedback packets (valid range `10`–`5000`, default `100`). Feedback may also flush earlier if a large burst of packets accumulates. |
 
 ## URL Patterns
 

@@ -15,6 +15,7 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 	}
 
 	// Read Common Feedback
+	_packet_feedbacks.clear();
 	size_t offset = 0; 
 	SetSenderSsrc(ByteReader<uint32_t>::ReadBigEndian(&payload[offset]));
 	offset += 4;
@@ -26,7 +27,12 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 	offset += 2;
 	_packet_status_count = ByteReader<uint16_t>::ReadBigEndian(&payload[offset]);
 	offset += 2;
-	_reference_time = ByteReader<uint24_t>::ReadBigEndian(&payload[offset]);
+	uint32_t raw_reference_time = ByteReader<uint24_t>::ReadBigEndian(&payload[offset]);
+	if ((raw_reference_time & 0x800000) != 0)
+	{
+		raw_reference_time |= 0xFF000000;
+	}
+	_reference_time = static_cast<int32_t>(raw_reference_time);
 	offset += 3;
 	_fb_packet_count = ByteReader<uint8_t>::ReadBigEndian(&payload[offset]);
 	offset += 1;
@@ -59,6 +65,11 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 			uint8_t symbol = (packet_chunk >> 13) & 0x03;
 			// Get Run Length (last 13 bits)
 			uint16_t run_length = packet_chunk & 0x1FFF;
+			if (run_length == 0 || symbol == 3)
+			{
+				logtt("Malformed transport-cc run-length chunk: symbol(%u) run_length(%u)", symbol, run_length);
+				return false;
+			}
 			uint16_t symbols_to_read = std::min<uint16_t>(run_length, _packet_status_count - i);
 
 			uint8_t delta_size = GetDeltaSize(symbol);
@@ -122,6 +133,11 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 				}
 
 				uint8_t symbol = (packet_chunk >> (2 * (7 - 1 - j))) & 0x03;
+				if (symbol == 3)
+				{
+					logtt("Malformed transport-cc 2-bit status chunk: reserved symbol 3");
+					return false;
+				}
 				uint8_t delta_size = GetDeltaSize(symbol);
 
 				auto info = std::make_shared<PacketFeedbackInfo>();
@@ -136,7 +152,11 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 		}
 	}
 
-	// Fill received delta info for packet feedbacks
+	// Fill received delta info for packet feedbacks.
+	// Per draft-holmer-rmcat-transport-wide-cc-extensions-01 section 3.1.5,
+	// each delta (250us ticks) is cumulative from the previous received packet,
+	// starting at reference_time * 64ms.
+	int64_t current_time_us = static_cast<int64_t>(_reference_time) * 64000;
 	for (auto& info : _packet_feedbacks)
 	{
 		int32_t received_delta = 0;
@@ -174,16 +194,37 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 
 		info->_received_delta = received_delta;
 
-		// Calc arrival time in ms
-		int64_t base_time_ms = _reference_time * 64; // reference time is multiples of 64ms
-		int64_t delta_time_ms = received_delta / 4; // received delta is in 1/4000 seconds scale
-		info->_arrival_time_ms = base_time_ms + delta_time_ms;
+		if (info->_received)
+		{
+			current_time_us += static_cast<int64_t>(received_delta) * 250;
+			info->_arrival_time_ms = current_time_us / 1000;
+		}
 	}
 
+	if (offset > payload_size)
+	{
+		logte("Parsed past transport-cc payload end. (offset %zu, payload_size %zu)", offset, payload_size);
+		return false;
+	}
+
+	// Accept 1..3 trailing zero-alignment bytes when a sender 32-bit aligns without RTCP P=1 padding.
 	if (offset != payload_size)
 	{
-		logte("Even though parsing transport-cc was completed, the payload is not fully parsed. (offset %zu, payload_size %zu)", offset, payload_size);
-		return false;
+		size_t remaining = payload_size - offset;
+		bool valid_zero_padding = (remaining < 4);
+		for (size_t idx = offset; valid_zero_padding && idx < payload_size; ++idx)
+		{
+			if (payload[idx] != 0)
+			{
+				valid_zero_padding = false;
+			}
+		}
+
+		if (valid_zero_padding == false)
+		{
+			logte("Even though parsing transport-cc was completed, the payload is not fully parsed. (offset %zu, payload_size %zu)", offset, payload_size);
+			return false;
+		}
 	}
 
 	return true;
@@ -192,6 +233,12 @@ bool TransportCc::Parse(const RtcpPacket &packet)
 // RtcpInfo must provide raw data
 std::shared_ptr<ov::Data> TransportCc::GetData() const 
 {
+	_has_padding = false;
+	if (_packet_status_count == 0 || _packet_feedbacks.empty())
+	{
+		return nullptr;
+	}
+
 	ov::ByteStream write_stream(4096);
 
 	// SSRC of packet sender
@@ -202,12 +249,12 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 	write_stream.WriteBE16(_base_sequence_number);
 	// packet status count
 	write_stream.WriteBE16(_packet_status_count);
-	// reference time
-	write_stream.WriteBE24(_reference_time);
+	// reference time (24-bit signed integer)
+	write_stream.WriteBE24(static_cast<uint32_t>(_reference_time) & 0xFFFFFF);
 	// fb pkt count
 	write_stream.WriteBE(_fb_packet_count);
 
-	logtt("Feedback - sender_ssrc(%u) media_ssrc(%u) base_sequence_number(%u) packet_status_count(%u) reference_time(%u) fb_sequence_number(%u)", 
+	logtt("Feedback - sender_ssrc(%u) media_ssrc(%u) base_sequence_number(%u) packet_status_count(%u) reference_time(%d) fb_sequence_number(%u)", 
 		_sender_ssrc, _media_ssrc, _base_sequence_number, _packet_status_count, _reference_time, _fb_packet_count);
 
 	// Make packet status chunk
@@ -224,6 +271,7 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 
 		logtt("index(%u) run_length(%u) one_bit_symbol_length(%u)", index, run_length, one_bit_symbol_length);
 
+		uint32_t remaining = _packet_status_count - index;
 		if (run_length > 14)
 		{
 			// Make run length chunk
@@ -236,10 +284,10 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 
 			chunk_type = 0;
 		}
-		else if (one_bit_symbol_length >= 14)
+		else if (one_bit_symbol_length >= 14 || (one_bit_symbol_length == remaining && one_bit_symbol_length > 7))
 		{
 			// Make one bit symbol chunk
-			symbol_count = 14;
+			symbol_count = std::min<uint16_t>(14, one_bit_symbol_length);
 			chunk_type = 1;
 		}
 		else if (run_length > 7)
@@ -251,7 +299,7 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 		else
 		{
 			// Make two bit symbol chunk
-			symbol_count = std::min(7, static_cast<int>(_packet_status_count - index));
+			symbol_count = std::min(7, static_cast<int>(remaining));
 			chunk_type = 2;
 		}
 
@@ -274,7 +322,7 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 			packet_status_chunk |= (symbol << 13);
 
 			// 13 bits run length
-			packet_status_chunk |= (run_length & 0x1FFF);
+			packet_status_chunk |= (symbol_count & 0x1FFF);
 		}
 		else if (chunk_type == 1)
 		{
@@ -344,12 +392,16 @@ std::shared_ptr<ov::Data> TransportCc::GetData() const
 		}
 	}
 
-	// RTCP Payload length must be 4 bytes aligned
+	// RTCP Payload length must be 4 bytes aligned (RFC 3550 padding: last octet = padding count)
 	size_t length = write_stream.GetLength();
 	size_t padding = (4 - (length % 4)) % 4;
-	for (size_t i = 0; i < padding; i++)
+	if (padding > 0)
 	{
-		write_stream.WriteBE(static_cast<uint8_t>(0));
+		for (size_t i = 0; i < padding - 1; i++)
+		{
+			write_stream.WriteBE(static_cast<uint8_t>(0));
+		}
+		write_stream.WriteBE(static_cast<uint8_t>(padding));
 		_has_padding = true;
 	}
 

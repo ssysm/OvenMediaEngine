@@ -197,48 +197,63 @@ bool RtpFrameJitterBuffer::IsBeyondRepair(const RtpFrame &frame)
 	return static_cast<int16_t>(frame.GetMinReceivedSeq() - *first_observed) <= 0;
 }
 
-void RtpFrameJitterBuffer::NotifyFrameDiscarded()
+void RtpFrameJitterBuffer::DispatchDiscardNotifications(const std::function<void(bool)> &callback,
+														const std::vector<bool> &notifications)
 {
-	if (_on_frame_discarded != nullptr)
+	if (callback == nullptr)
 	{
-		_on_frame_discarded(_keyframe_count > 0);
+		return;
+	}
+	for (bool keyframe_arriving : notifications)
+	{
+		callback(keyframe_arriving);
 	}
 }
 
 bool RtpFrameJitterBuffer::InsertPacket(const std::shared_ptr<RtpPacket> &packet)
 {
-	ov::LockGuard<ov::Mutex> lock(_lock);
-	auto timestamp = GetExtentedTimestamp(packet->Timestamp());
+	std::function<void(bool)> on_discarded;
+	std::vector<bool> discard_notifications;
+	{
+		ov::LockGuard<ov::Mutex> lock(_lock);
+		auto timestamp = GetExtentedTimestamp(packet->Timestamp());
 
-	// Reject packets for an already-emitted/dropped frame. Without this a
-	// late RTX would resurrect a phantom RtpFrame for an old timestamp.
-	if (_has_processed_timestamp && timestamp <= _last_processed_timestamp)
-	{
-		return false;
+		// Reject packets for an already-emitted/dropped frame. Without this a
+		// late RTX would resurrect a phantom RtpFrame for an old timestamp.
+		if (_has_processed_timestamp && timestamp <= _last_processed_timestamp)
+		{
+			return false;
+		}
+
+		auto it = _rtp_frames.find(timestamp);
+		std::shared_ptr<RtpFrame> frame;
+		if (it == _rtp_frames.end())
+		{
+			frame = std::make_shared<RtpFrame>(packet->Timestamp());
+			_rtp_frames[timestamp] = frame;
+		}
+		else
+		{
+			frame = it->second;
+		}
+
+		auto packets_before = frame->PacketCount();
+		bool keyframe_before = frame->IsKeyframe();
+		frame->InsertPacket(packet);
+		_packet_count += frame->PacketCount() - packets_before;
+		if (keyframe_before == false && frame->IsKeyframe())
+		{
+			_keyframe_count++;
+		}
+		_has_frames.store(true, std::memory_order_relaxed);
+		EnforcePacketBudget(discard_notifications);
+		if (discard_notifications.empty() == false)
+		{
+			on_discarded = _on_frame_discarded;
+		}
 	}
 
-	auto it = _rtp_frames.find(timestamp);
-	std::shared_ptr<RtpFrame> frame;
-	if (it == _rtp_frames.end())
-	{
-		frame = std::make_shared<RtpFrame>(packet->Timestamp());
-		_rtp_frames[timestamp] = frame;
-	}
-	else
-	{
-		frame = it->second;
-	}
-
-	auto packets_before = frame->PacketCount();
-	bool keyframe_before = frame->IsKeyframe();
-	frame->InsertPacket(packet);
-	_packet_count += frame->PacketCount() - packets_before;
-	if (keyframe_before == false && frame->IsKeyframe())
-	{
-		_keyframe_count++;
-	}
-	_has_frames.store(true, std::memory_order_relaxed);
-	EnforcePacketBudget();
+	DispatchDiscardNotifications(on_discarded, discard_notifications);
 	return true;
 }
 
@@ -248,10 +263,17 @@ bool RtpFrameJitterBuffer::IsEmpty()
 	return _rtp_frames.empty();
 }
 
-RtpFrameJitterBuffer::FrameMap::iterator RtpFrameJitterBuffer::RemoveFrame(FrameMap::iterator it)
+bool RtpFrameJitterBuffer::HasKeyframe() const
+{
+	ov::LockGuard<ov::Mutex> lock(_lock);
+	return _keyframe_count > 0;
+}
+
+RtpFrameJitterBuffer::FrameMap::iterator RtpFrameJitterBuffer::RemoveFrame(FrameMap::iterator it, bool was_discarded)
 {
 	auto frame = it->second;
 	MarkFrameProcessed(it->first, *frame);
+	_last_processed_was_discard = was_discarded;
 	_packet_count -= std::min(_packet_count, frame->PacketCount());
 	if (frame->IsKeyframe() && _keyframe_count > 0)
 	{
@@ -262,7 +284,7 @@ RtpFrameJitterBuffer::FrameMap::iterator RtpFrameJitterBuffer::RemoveFrame(Frame
 	return next;
 }
 
-void RtpFrameJitterBuffer::EnforcePacketBudget()
+void RtpFrameJitterBuffer::EnforcePacketBudget(std::vector<bool> &discard_notifications)
 {
 	// Only an incomplete head can pin the buffer; a complete head drains on
 	// the next pop
@@ -285,8 +307,8 @@ void RtpFrameJitterBuffer::EnforcePacketBudget()
 			logtd("Frame buffer over %zu packets, giving up the incomplete head frame - ts(%u) packets(%zu) buffered_frames(%zu)",
 				  MAX_PACKETS, frame->Timestamp(), frame->PacketCount(), _rtp_frames.size());
 		}
-		RemoveFrame(it);
-		NotifyFrameDiscarded();
+		RemoveFrame(it, /*was_discarded=*/true);
+		discard_notifications.push_back(_keyframe_count > 0);
 	}
 }
 
@@ -318,11 +340,12 @@ void RtpFrameJitterBuffer::AdvanceProcessedSeq(RtpFrame &frame)
 	}
 }
 
-void RtpFrameJitterBuffer::BurnOutExpiredFrames()
+void RtpFrameJitterBuffer::BurnOutExpiredFrames(std::vector<bool> &discard_notifications)
 {
-	// Legacy path when no NACK hold is wired in: drop incomplete predecessors
-	// only when a later completed frame exists. Matches pre-NACK behavior so
-	// a single in-flight frame isn't burned out prematurely.
+	// Non-NACK path:
+	// 1. If a later completed frame exists, discard incomplete predecessors immediately.
+	// 2. Otherwise (e.g. only incomplete frames arrived or the video track went idle),
+	//    discard an incomplete head once no new packet has arrived for _non_nack_hold_ms.
 	if (!_hold_ms_provider)
 	{
 		auto completed_it = _rtp_frames.begin();
@@ -330,18 +353,34 @@ void RtpFrameJitterBuffer::BurnOutExpiredFrames()
 		{
 			++completed_it;
 		}
-		if (completed_it == _rtp_frames.begin() || completed_it == _rtp_frames.end())
+		if (completed_it != _rtp_frames.begin() && completed_it != _rtp_frames.end())
 		{
+			auto it = _rtp_frames.begin();
+			while (it != completed_it)
+			{
+				auto frame = it->second;
+				logtt("Frame discarded - ts(%u) packets(%zu) marked(%s)",
+					  frame->Timestamp(), frame->PacketCount(), frame->IsMarked() ? "true" : "false");
+				it = RemoveFrame(it, /*was_discarded=*/true);
+				discard_notifications.push_back(_keyframe_count > 0);
+			}
 			return;
 		}
 
 		auto it = _rtp_frames.begin();
-		while (it != completed_it)
+		while (it != _rtp_frames.end())
 		{
 			auto frame = it->second;
-			logtt("Frame discarded - ts(%u) packets(%zu) marked(%s)",
-				  frame->Timestamp(), frame->PacketCount(), frame->IsMarked() ? "true" : "false");
-			it = RemoveFrame(it);
+			if (frame->IsCompleted() || frame->GetElapsedSinceLastPacket() <= _non_nack_hold_ms)
+			{
+				break;
+			}
+			logtd("Frame discarded after non-NACK hold %ums - ts(%u) packets(%zu) marked(%s) since_last(%llums)",
+				  _non_nack_hold_ms, frame->Timestamp(), frame->PacketCount(),
+				  frame->IsMarked() ? "true" : "false",
+				  static_cast<unsigned long long>(frame->GetElapsedSinceLastPacket()));
+			it = RemoveFrame(it, /*was_discarded=*/true);
+			discard_notifications.push_back(_keyframe_count > 0);
 		}
 		return;
 	}
@@ -366,8 +405,8 @@ void RtpFrameJitterBuffer::BurnOutExpiredFrames()
 			logtd("Frame given up, its start was lost before the stream was observed - ts(%u) packets(%zu) min_recv_seq(%u) max_recv_seq(%u) elapsed(%llums)",
 				  frame->Timestamp(), frame->PacketCount(), frame->GetMinReceivedSeq(), frame->GetMaxReceivedSeq(),
 				  static_cast<unsigned long long>(frame->GetElapsed()));
-			it = RemoveFrame(it);
-			NotifyFrameDiscarded();
+			it = RemoveFrame(it, /*was_discarded=*/true);
+			discard_notifications.push_back(_keyframe_count > 0);
 			continue;
 		}
 		// The hold clock runs from the frame's last new packet: a large keyframe
@@ -389,20 +428,31 @@ void RtpFrameJitterBuffer::BurnOutExpiredFrames()
 			  frame->GetMaxReceivedSeq(),
 			  static_cast<unsigned long long>(frame->GetElapsed()),
 			  static_cast<unsigned long long>(frame->GetElapsedSinceLastPacket()));
-		it = RemoveFrame(it);
-		NotifyFrameDiscarded();
+		it = RemoveFrame(it, /*was_discarded=*/true);
+		discard_notifications.push_back(_keyframe_count > 0);
 	}
 }
 
 bool RtpFrameJitterBuffer::HasAvailableFrame()
 {
-	ov::LockGuard<ov::Mutex> lock(_lock);
-	return HasAvailableFrameInternal();
+	bool available = false;
+	std::function<void(bool)> on_discarded;
+	std::vector<bool> discard_notifications;
+	{
+		ov::LockGuard<ov::Mutex> lock(_lock);
+		available = HasAvailableFrameInternal(discard_notifications);
+		if (discard_notifications.empty() == false)
+		{
+			on_discarded = _on_frame_discarded;
+		}
+	}
+	DispatchDiscardNotifications(on_discarded, discard_notifications);
+	return available;
 }
 
-bool RtpFrameJitterBuffer::HasAvailableFrameInternal()
+bool RtpFrameJitterBuffer::HasAvailableFrameInternal(std::vector<bool> &discard_notifications)
 {
-	BurnOutExpiredFrames();
+	BurnOutExpiredFrames(discard_notifications);
 	auto it = _rtp_frames.begin();
 	if (it == _rtp_frames.end())
 	{
@@ -440,7 +490,39 @@ bool RtpFrameJitterBuffer::HasAvailableFrameInternal()
 				logtd("Release held head despite prior NACK pending: ts(%u) head_start(%u) lowest_pending(%u) elapsed(%llums) hold(%ums) buffered_packets(%zu)",
 					  head->Timestamp(), head_start, *lowest,
 					  static_cast<unsigned long long>(head->GetElapsed()), hold_ms, _packet_count);
-				NotifyFrameDiscarded();
+				if (_has_gap_notified_timestamp == false || _last_gap_notified_timestamp != it->first)
+				{
+					_has_gap_notified_timestamp = true;
+					_last_gap_notified_timestamp = it->first;
+					discard_notifications.push_back(_keyframe_count > 0);
+				}
+			}
+		}
+	}
+	else if (_has_processed_seq && _last_processed_was_discard == false && head->IsKeyframe() == false)
+	{
+		// Non-NACK inter-frame sequence gap detection: if an entire prior frame was lost
+		// (so no RtpFrame object ever existed for it) and a complete delta frame arrives
+		// after a sequence gap, hold briefly for reordering then surface the loss once.
+		uint16_t expected_seq = static_cast<uint16_t>(_last_processed_max_seq + 1);
+		uint16_t head_start = head->GetFirstSequenceNumber();
+		int16_t gap = static_cast<int16_t>(head_start - expected_seq);
+		if (gap > 0)
+		{
+			if (_reorder_window_ms > 0 && head->GetElapsed() < _reorder_window_ms && _packet_count <= MAX_PACKETS)
+			{
+				logtt("Hold complete delta head for non-NACK reorder window: ts(%u) expected_seq(%u) head_start(%u) elapsed(%llums) window(%ums)",
+					  head->Timestamp(), expected_seq, head_start,
+					  static_cast<unsigned long long>(head->GetElapsed()), _reorder_window_ms);
+				return false;
+			}
+			if (_has_gap_notified_timestamp == false || _last_gap_notified_timestamp != it->first)
+			{
+				logtd("Unresolved non-NACK inter-frame gap: ts(%u) expected_seq(%u) head_start(%u) gap(%d)",
+					  head->Timestamp(), expected_seq, head_start, static_cast<int>(gap));
+				_has_gap_notified_timestamp = true;
+				_last_gap_notified_timestamp = it->first;
+				discard_notifications.push_back(_keyframe_count > 0);
 			}
 		}
 	}
@@ -450,20 +532,28 @@ bool RtpFrameJitterBuffer::HasAvailableFrameInternal()
 
 std::shared_ptr<RtpFrame> RtpFrameJitterBuffer::PopAvailableFrame()
 {
-	ov::LockGuard<ov::Mutex> lock(_lock);
-	if (HasAvailableFrameInternal() == false)
+	std::shared_ptr<RtpFrame> frame;
+	std::function<void(bool)> on_discarded;
+	std::vector<bool> discard_notifications;
 	{
-		return nullptr;
+		ov::LockGuard<ov::Mutex> lock(_lock);
+		if (HasAvailableFrameInternal(discard_notifications))
+		{
+			auto it = _rtp_frames.begin();
+			frame = it->second;
+
+			logtt("Pop frame ts(%u) ext(%" PRIu64 ") packets(%zu) elapsed(%llums) buffered(%zu)",
+				  frame->Timestamp(), it->first, frame->PacketCount(),
+				  static_cast<unsigned long long>(frame->GetElapsed()),
+				  _rtp_frames.size());
+
+			RemoveFrame(it, /*was_discarded=*/false);
+		}
+		if (discard_notifications.empty() == false)
+		{
+			on_discarded = _on_frame_discarded;
+		}
 	}
-
-	auto it = _rtp_frames.begin();
-	auto frame = it->second;
-
-	logtt("Pop frame ts(%u) ext(%" PRIu64 ") packets(%zu) elapsed(%llums) buffered(%zu)",
-		  frame->Timestamp(), it->first, frame->PacketCount(),
-		  static_cast<unsigned long long>(frame->GetElapsed()),
-		  _rtp_frames.size());
-
-	RemoveFrame(it);
+	DispatchDiscardNotifications(on_discarded, discard_notifications);
 	return frame;
 }

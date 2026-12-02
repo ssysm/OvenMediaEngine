@@ -46,6 +46,7 @@ public:
 
 	// Parse from Data
 	bool		Parse(const std::shared_ptr<const ov::Data> &data);
+	bool		IsAvailable() const { return _is_available; }
 
 	// Getter
 	bool		Marker() const;

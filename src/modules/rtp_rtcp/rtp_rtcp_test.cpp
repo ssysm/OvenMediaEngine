@@ -493,3 +493,329 @@ TEST(RtpRtcpReceiverReport, NoReportBeforeMediaPacket)
 
 	rtp_rtcp->Stop();
 }
+
+// ---- Transport-CC receive path ----
+
+namespace
+{
+class TransportCcSink : public ov::Node
+{
+public:
+	TransportCcSink() : ov::Node(NodeType::Srtp) {}
+	bool OnDataReceivedFromPrevNode(NodeType from_node, const std::shared_ptr<ov::Data> &data) override
+	{
+		if (from_node != NodeType::Rtcp)
+		{
+			return true;
+		}
+		const uint8_t *buf = data->GetDataAs<uint8_t>();
+		size_t remaining = data->GetLength();
+		std::vector<RtcpPacketType> packet_types;
+		while (remaining > 0)
+		{
+			RtcpPacket packet;
+			size_t block_size = 0;
+			if (packet.Parse(buf, remaining, block_size) == false || block_size == 0 || block_size > remaining)
+			{
+				break;
+			}
+			packet_types.push_back(packet.GetType());
+			if (packet.GetType() == RtcpPacketType::RTPFB &&
+				packet.GetFMT() == static_cast<uint8_t>(RTPFBFMT::TRANSPORT_CC))
+			{
+				auto fb = std::make_shared<TransportCc>();
+				if (fb->Parse(packet))
+				{
+					_feedbacks.push_back(fb);
+				}
+			}
+			buf += block_size;
+			remaining -= block_size;
+		}
+		if (packet_types.empty() == false)
+		{
+			_rtcp_packet_shapes.push_back(packet_types);
+		}
+		return true;
+	}
+	bool OnDataReceivedFromNextNode(NodeType, const std::shared_ptr<const ov::Data> &) override
+	{
+		return true;
+	}
+	std::vector<std::shared_ptr<TransportCc>> _feedbacks;
+	std::vector<std::vector<RtcpPacketType>> _rtcp_packet_shapes;
+};
+
+class DiscardTrackingObserver : public CountingObserver
+{
+public:
+	void OnRtpFrameDiscarded(uint32_t track_id, bool keyframe_arriving) override
+	{
+		_discarded_tracks.push_back({track_id, keyframe_arriving});
+	}
+	std::vector<std::pair<uint32_t, bool>> _discarded_tracks;
+};
+
+std::shared_ptr<ov::Data> MakeNonMarkerVideoTwccData(uint16_t seq, uint16_t tw_seq, uint32_t ts)
+{
+	RtpPacket packet;
+	packet.SetPayloadType(kMediaPt);
+	packet.SetMarker(false);
+	packet.SetSequenceNumber(seq);
+	packet.SetSsrc(kMediaSsrc);
+	packet.SetTimestamp(ts);
+	AddTwcc(packet, tw_seq);
+	// H264 FU-A start packet (type 28, S=1, E=0, IDR type 5)
+	const uint8_t fua[] = {0x7C, 0x85, 0x88, 0x84, 0x21, 0x00};
+	packet.SetPayload(fua, sizeof(fua));
+	return packet.GetData();
+}
+}  // namespace
+
+// Under packet loss the video marker packet may be lost; TWCC feedback must still
+// be emitted once the configured feedback interval elapses.
+TEST(RtpRtcpTransportCc, SendsFeedbackWithoutVideoMarkerPacket)
+{
+	auto observer = std::make_shared<CountingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+	auto sink = std::make_shared<TransportCcSink>();
+	rtp_rtcp->RegisterNextNode(sink);
+
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, /*feedback_interval_ms=*/20);
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeNonMarkerVideoTwccData(10, 500, 90000));
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeNonMarkerVideoTwccData(11, 501, 90000));
+
+	ASSERT_GE(sink->_feedbacks.size(), 1u);
+	EXPECT_EQ(sink->_feedbacks.back()->GetBaseSequenceNumber(), 500);
+	EXPECT_EQ(sink->_feedbacks.back()->GetPacketStatusCount(), 2);
+
+	rtp_rtcp->Stop();
+}
+
+// Padding-only RTX bandwidth probes must be acknowledged via TWCC feedback when due.
+TEST(RtpRtcpTransportCc, FlushesFeedbackOnRtxPaddingProbes)
+{
+	auto observer = std::make_shared<CountingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+	auto sink = std::make_shared<TransportCcSink>();
+	rtp_rtcp->RegisterNextNode(sink);
+
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	rtp_rtcp->RegisterRtxStream(kRtxSsrc, kMediaSsrc, kRtxPt, kMediaPt);
+	rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, /*feedback_interval_ms=*/20);
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeRtxProbeData(1, 700));
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeRtxProbeData(2, 701));
+
+	ASSERT_GE(sink->_feedbacks.size(), 1u);
+	EXPECT_EQ(sink->_feedbacks.back()->GetBaseSequenceNumber(), 700);
+	EXPECT_EQ(sink->_feedbacks.back()->GetPacketStatusCount(), 2);
+
+	rtp_rtcp->Stop();
+}
+
+// Even when NACK/RTX is disabled (the default), discarding an incomplete video frame
+// must notify the observer so WebRTCStream can send a rate-limited PLI.
+TEST(RtpRtcpFrameDiscarded, NotifiesObserverWithoutNackEnabled)
+{
+	auto observer = std::make_shared<DiscardTrackingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	// Frame 1: incomplete (FU-A start only, marker/end lost)
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeNonMarkerVideoTwccData(10, 10, 90000));
+	// Frame 2: complete single-NAL delta frame (non-IDR type 1 -> keyframe_arriving=false)
+	{
+		RtpPacket p2;
+		p2.SetPayloadType(kMediaPt);
+		p2.SetMarker(true);
+		p2.SetSequenceNumber(12);
+		p2.SetSsrc(kMediaSsrc);
+		p2.SetTimestamp(93000);
+		const uint8_t p_nal[] = {0x41, 0x9A, 0x00, 0x10};
+		p2.SetPayload(p_nal, sizeof(p_nal));
+		rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, p2.GetData());
+	}
+
+	ASSERT_EQ(observer->_discarded_tracks.size(), 1u);
+	EXPECT_EQ(observer->_discarded_tracks[0].first, kVideoTrack);
+	EXPECT_FALSE(observer->_discarded_tracks[0].second);
+
+	rtp_rtcp->Stop();
+}
+
+// Malformed RTP extensions (1-byte element overflowing extension block, or 2-byte header/length OOB)
+// must be rejected by RtpPacket::Parse and dropped by RtpRtcp before TWCC/RTX accounting.
+TEST(RtpPacketMalformedExtension, RejectsMalformedOneAndTwoByteExtensions)
+{
+	// 1-byte header (0xBEDE), length = 1 word (4 bytes), element header = (id=5 << 4) | (len-1 = 15 -> 16 bytes > 3 remaining)
+	const uint8_t bad_one_byte[] = {
+		0x90, 0x60, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x01,
+		0x11, 0x11, 0x11, 0x11,
+		0xBE, 0xDE, 0x00, 0x01,
+		0x5F, 0x00, 0x01, 0x00
+	};
+	RtpPacket p1(std::make_shared<ov::Data>(bad_one_byte, sizeof(bad_one_byte)));
+	EXPECT_FALSE(p1.IsAvailable());
+
+	// 2-byte header (0x1000), length = 1 word (4 bytes), 3 zero padding bytes + 1 trailing non-zero byte (no room for 2-byte header)
+	const uint8_t bad_two_byte_hdr[] = {
+		0x90, 0x60, 0x00, 0x02,
+		0x00, 0x00, 0x00, 0x02,
+		0x11, 0x11, 0x11, 0x11,
+		0x10, 0x00, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x05
+	};
+	RtpPacket p2(std::make_shared<ov::Data>(bad_two_byte_hdr, sizeof(bad_two_byte_hdr)));
+	EXPECT_FALSE(p2.IsAvailable());
+
+	// 2-byte header (0x1000), length = 1 word (4 bytes), element id=5 len=10 (> 2 remaining)
+	const uint8_t bad_two_byte_len[] = {
+		0x90, 0x60, 0x00, 0x03,
+		0x00, 0x00, 0x00, 0x03,
+		0x11, 0x11, 0x11, 0x11,
+		0x10, 0x00, 0x00, 0x01,
+		0x05, 0x0A, 0x00, 0x00
+	};
+	RtpPacket p3(std::make_shared<ov::Data>(bad_two_byte_len, sizeof(bad_two_byte_len)));
+	EXPECT_FALSE(p3.IsAvailable());
+
+	// RtpRtcp must drop malformed packets before TWCC bookkeeping
+	auto observer = std::make_shared<CountingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+	auto sink = std::make_shared<TransportCcSink>();
+	rtp_rtcp->RegisterNextNode(sink);
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, 0);
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	EXPECT_FALSE(rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, std::make_shared<ov::Data>(bad_one_byte, sizeof(bad_one_byte))));
+	EXPECT_TRUE(sink->_feedbacks.empty());
+	rtp_rtcp->Stop();
+}
+
+// Without a=rtcp-rsize, standalone TWCC feedback must be wrapped in a compound RTCP packet (empty RR + TWCC).
+// With a=rtcp-rsize enabled, standalone TWCC feedback is sent directly.
+TEST(RtpRtcpTransportCc, CompoundRrWhenRtcpRsizeDisabledAndStandaloneWhenEnabled)
+{
+	auto run_case = [](bool rtcp_rsize) {
+		auto observer = std::make_shared<CountingObserver>();
+		auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+		auto sink = std::make_shared<TransportCcSink>();
+		rtp_rtcp->RegisterNextNode(sink);
+
+		RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+		video_id.ssrc = kMediaSsrc;
+		EXPECT_TRUE(rtp_rtcp->AddRtpReceiver(
+			MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+			video_id));
+		rtp_rtcp->SetRtcpReducedSize(rtcp_rsize);
+		rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, 0);
+		EXPECT_TRUE(rtp_rtcp->Start());
+
+		rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeNonMarkerVideoTwccData(1, 100, 90000));
+		rtp_rtcp->Stop();
+		return sink;
+	};
+
+	auto compound_sink = run_case(false);
+	ASSERT_EQ(compound_sink->_feedbacks.size(), 1u);
+	ASSERT_EQ(compound_sink->_rtcp_packet_shapes.size(), 1u);
+	ASSERT_EQ(compound_sink->_rtcp_packet_shapes[0].size(), 2u);
+	EXPECT_EQ(compound_sink->_rtcp_packet_shapes[0][0], RtcpPacketType::RR);
+	EXPECT_EQ(compound_sink->_rtcp_packet_shapes[0][1], RtcpPacketType::RTPFB);
+
+	auto rsize_sink = run_case(true);
+	ASSERT_EQ(rsize_sink->_feedbacks.size(), 1u);
+	ASSERT_EQ(rsize_sink->_rtcp_packet_shapes.size(), 1u);
+	ASSERT_EQ(rsize_sink->_rtcp_packet_shapes[0].size(), 1u);
+	EXPECT_EQ(rsize_sink->_rtcp_packet_shapes[0][0], RtcpPacketType::RTPFB);
+}
+
+// OnPeriodicTick flushes pending TWCC feedback and idle non-NACK video deadlines even with no further RTP.
+TEST(RtpRtcpTransportCc, PeriodicTickFlushesPendingTwccAndIdleVideoDiscard)
+{
+	auto observer = std::make_shared<DiscardTrackingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+	auto sink = std::make_shared<TransportCcSink>();
+	rtp_rtcp->RegisterNextNode(sink);
+
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	ASSERT_TRUE(rtp_rtcp->SetNonNackJitterBufferDeadlines(kVideoTrack, /*non_nack_hold_ms=*/25, /*reorder_window_ms=*/15));
+	rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, /*feedback_interval_ms=*/25);
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	// Single incomplete video packet arrives, then video goes completely idle.
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeNonMarkerVideoTwccData(10, 800, 90000));
+	EXPECT_TRUE(sink->_feedbacks.empty());
+	EXPECT_TRUE(observer->_discarded_tracks.empty());
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(40));
+	rtp_rtcp->OnPeriodicTick();
+
+	ASSERT_EQ(sink->_feedbacks.size(), 1u);
+	EXPECT_EQ(sink->_feedbacks[0]->GetBaseSequenceNumber(), 800);
+	ASSERT_EQ(observer->_discarded_tracks.size(), 1u);
+	EXPECT_EQ(observer->_discarded_tracks[0].first, kVideoTrack);
+	EXPECT_FALSE(observer->_discarded_tracks[0].second);
+
+	rtp_rtcp->Stop();
+}
+
+// Early RTX packet arriving before primary media is seen is dropped for media delivery
+// yet still accounted for in TWCC feedback.
+TEST(RtpRtcpTransportCc, EarlyRtxBeforePrimaryMediaStillAccountedForInTwcc)
+{
+	auto observer = std::make_shared<CountingObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+	auto sink = std::make_shared<TransportCcSink>();
+	rtp_rtcp->RegisterNextNode(sink);
+
+	RtpRtcp::RtpTrackIdentifier video_id(kVideoTrack);
+	video_id.ssrc = kMediaSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(
+		MakeTrack(kVideoTrack, cmn::MediaType::Video, cmn::MediaCodecId::H264, 90000, cmn::BitstreamFormat::H264_RTP_RFC_6184),
+		video_id));
+	// Register RTX PT dynamically (simulcast style, without RegisterRtxStream)
+	rtp_rtcp->RegisterRtxPayloadType(kRtxPt, kMediaPt);
+	rtp_rtcp->EnableTransportCcFeedback(kTwccExtId, 0);
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	// Early RTX packet arrives before any primary media packet on kMediaSsrc
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, MakeRtxData(1, 55, 90000));
+	EXPECT_EQ(observer->_frames.load(), 0);
+	ASSERT_EQ(sink->_feedbacks.size(), 1u);
+	EXPECT_EQ(sink->_feedbacks[0]->GetBaseSequenceNumber(), 55);
+	EXPECT_EQ(sink->_feedbacks[0]->GetPacketStatusCount(), 1);
+
+	rtp_rtcp->Stop();
+}

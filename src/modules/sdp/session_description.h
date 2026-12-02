@@ -105,6 +105,17 @@ public:
 	const std::shared_ptr<const MediaDescription> GetMediaByMid(const ov::String &mid) const;
 	const std::vector<std::shared_ptr<const MediaDescription>> &GetMediaList() const;
 
+	// Session-level extmap (RFC 8285 section 5)
+	void AddExtmap(uint8_t id, ov::String attribute, MediaDescription::Direction direction = MediaDescription::Direction::Unknown);
+	std::map<uint8_t, ov::String> GetExtmap() const;
+	MediaDescription::Direction GetExtmapDirection(uint8_t id) const;
+	bool FindExtmapExact(const ov::String &exact_uri, uint8_t &id, ov::String &uri, MediaDescription::Direction *direction = nullptr) const;
+	bool FindExtmapExactForMedia(const std::shared_ptr<const MediaDescription> &media_desc,
+								 const ov::String &exact_uri,
+								 uint8_t &id,
+								 ov::String &uri,
+								 MediaDescription::Direction *effective_direction = nullptr) const;
+
 	// Common attr
 	ov::String GetFingerprintAlgorithm() const override;
 	ov::String GetFingerprintValue() const override;
@@ -154,6 +165,10 @@ private:
 
 	// group:Bundle
 	std::vector<ov::String> _bundles;
+
+	// Session-level extmap
+	std::map<uint8_t, ov::String> _extmap;
+	std::map<uint8_t, MediaDescription::Direction> _extmap_direction;
 
 	// Media
 	std::vector<std::shared_ptr<const MediaDescription>> _media_list;
