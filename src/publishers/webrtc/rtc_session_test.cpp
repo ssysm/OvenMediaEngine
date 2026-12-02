@@ -12,6 +12,9 @@
 #include <gtest/gtest.h>
 #include <modules/rtp_rtcp/red_rtp_packet.h>
 #include <modules/rtp_rtcp/rtcp_info/nack.h>
+#include <modules/rtp_rtcp/rtcp_info/transport_cc.h>
+#include <modules/rtp_rtcp/rtcp_packet.h>
+#include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_playout_delay.h>
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_transport_cc.h>
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extensions.h>
 
@@ -43,7 +46,11 @@ namespace
 		{
 			if (from_node == NodeType::Rtp)
 			{
-				rtp_packets.push_back(data);
+				{
+					std::lock_guard<std::mutex> lock(mutex);
+					rtp_packets.push_back(data);
+				}
+				cv.notify_all();
 			}
 			return true;
 		}
@@ -53,6 +60,20 @@ namespace
 			return true;
 		}
 
+		bool WaitForCount(size_t count, std::chrono::milliseconds timeout)
+		{
+			std::unique_lock<std::mutex> lock(mutex);
+			return cv.wait_for(lock, timeout, [this, count]() { return rtp_packets.size() >= count; });
+		}
+
+		std::vector<std::shared_ptr<ov::Data>> SnapshotPackets() const
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			return rtp_packets;
+		}
+
+		mutable std::mutex mutex;
+		std::condition_variable cv;
 		std::vector<std::shared_ptr<ov::Data>> rtp_packets;
 	};
 }  // namespace
@@ -887,6 +908,97 @@ protected:
 		return session->_newest_keyframe_packet_index;
 	}
 
+	void SetClockForTesting(std::function<std::chrono::steady_clock::time_point()> clock)
+	{
+		session->_clock_for_testing = std::move(clock);
+	}
+
+	void SetPaceSleepForTesting(std::function<void(std::chrono::steady_clock::duration)> sleep_fn)
+	{
+		session->_pace_sleep_for_testing = std::move(sleep_fn);
+	}
+
+	void EnableSendPacing(bool enabled) { session->_send_pacing_enabled = enabled; }
+	void EnableVideoShedding(bool enabled) { session->_video_shedding_enabled = enabled; }
+	void SetAutoAbr(bool enabled) { session->_auto_abr.store(enabled, std::memory_order_release); }
+	void SetBurstAndMediaRate(uint64_t burst_bytes, double media_bytes_per_sec)
+	{
+		session->_rtx_burst_bytes.store(burst_bytes, std::memory_order_relaxed);
+		session->_media_bytes_per_second.store(media_bytes_per_sec, std::memory_order_relaxed);
+		session->_unshed_media_bytes_per_second = media_bytes_per_sec;
+	}
+	bool PaceSend(size_t bytes) { return session->PaceSend(bytes, false) == RtcSession::PaceResult::Proceed; }
+	void AttachBandwidthEstimator(std::shared_ptr<RtcBandwidthEstimator> bwe)
+	{
+		session->_bandwidth_estimator = std::move(bwe);
+	}
+	void EnableAdaptivePlayoutDelay(int min_ms, int max_ms)
+	{
+		const auto norm					   = RtpHeaderExtensionPlayoutDelay::NormalizeMilliseconds(min_ms, max_ms);
+		session->_playout_delay_negotiated = true;
+		session->_config_playout_min_ms	   = norm.min_ms;
+		session->_config_playout_max_ms	   = norm.max_ms;
+		session->_playout_min_ms.store(norm.min_ms, std::memory_order_relaxed);
+		session->_playout_max_ms.store(norm.max_ms, std::memory_order_relaxed);
+	}
+	void SetRedUlpfec(bool red, bool ulpfec)
+	{
+		session->_red_enabled	 = red;
+		session->_ulpfec_enabled = ulpfec;
+	}
+	void SetRtxEnabled(bool enabled) { session->_rtx_enabled = enabled; }
+	void RecordRtcpRttMs(int64_t rtt_ms) { session->RecordRtcpRttMs(rtt_ms); }
+	void TriggerAdaptivePlayoutNack() { session->UpdateAdaptivePlayoutDelay(); }
+	bool SetPlayoutDelayDirect(const std::shared_ptr<RtpPacket> &pkt, int min_ms, int max_ms)
+	{
+		return session->SetPlayoutDelay(pkt, min_ms, max_ms);
+	}
+	void StartSendThread() { session->StartSendThread(); }
+	void EnqueueRtxPacket(std::shared_ptr<RtpPacket> pkt, uint16_t orig_seq)
+	{
+		session->EnqueueRtx(RtcSession::PendingRtx{std::move(pkt), 0, orig_seq, false});
+	}
+	void SendRtxNow(std::shared_ptr<RtpPacket> pkt, uint16_t orig_seq)
+	{
+		session->SendRtx(RtcSession::PendingRtx{std::move(pkt), 0, orig_seq, false});
+	}
+	size_t AdaptiveNackRingCount() const { return session->_nack_second_ring_count; }
+	int CurrentPlayoutMinMs() const { return session->_playout_min_ms.load(std::memory_order_relaxed); }
+	int CurrentPlayoutMaxMs() const { return session->_playout_max_ms.load(std::memory_order_relaxed); }
+	uint16_t VideoRtpSeqNo() const { return session->_video_rtp_sequence_number; }
+	bool IsShedding() const { return session->_shedding; }
+	void SetupRecordingSession(const std::shared_ptr<RtcPlaylist> &playlist,
+							   const std::shared_ptr<const RtcRendition> &rendition,
+							   const std::shared_ptr<RecordingNode> &wire,
+							   bool with_audio_slot = false)
+	{
+		session->_video_payload_type = kVideoPayloadType;
+		session->_video_ssrc		 = 1000;
+		session->_playlist			 = playlist;
+		session->_current_rendition	 = rendition;
+		session->_rtp_rtcp			 = std::make_shared<RtpRtcp>(nullptr);
+		ASSERT_TRUE(session->_rtp_rtcp->AddRtpSender(kVideoPayloadType, 1000, 90000, "test"));
+		if (with_audio_slot)
+		{
+			AddAudioSlot(2000, kAudioPayloadType);
+		}
+		session->_rtp_rtcp->RegisterNextNode(wire);
+		ASSERT_TRUE(session->_rtp_rtcp->Start());
+		ASSERT_TRUE(session->pub::Session::Start());
+	}
+
+	void AddAudioSlot(uint32_t ssrc, uint8_t payload_type)
+	{
+		session->_audio_payload_type = payload_type;
+		RtcSession::AudioSlot slot;
+		slot.mid		  = "audio0";
+		slot.ssrc		  = ssrc;
+		slot.payload_type = payload_type;
+		slot.active		  = true;
+		session->_audio_slots.push_back(slot);
+		ASSERT_TRUE(session->_rtp_rtcp->AddRtpSender(payload_type, ssrc, 48000, "test"));
+	}
+
 	std::shared_ptr<RtcApplication> app;
 	std::shared_ptr<RtcStream> stream;
 	std::shared_ptr<RtcSession> session;
@@ -1065,4 +1177,815 @@ TEST_F(RtcSessionTest, KeyframeCutoffArmsOnlyAfterCompleteSuccessfulSend)
 	ProcessOutgoingRtp(make_kf_part(6, 3000, false, true));
 	EXPECT_TRUE(HasSentKeyframe());
 	EXPECT_EQ(NewestKeyframePacketIndex(), 5u);
+}
+
+// <SendPacing>: off by default; when enabled, allows one keyframe burst (at least 64 KB)
+// immediately, then paces excess traffic at 2.5x max(media_rate, rendition_bitrate).
+TEST_F(RtcSessionTest, SendPacingAllowsKeyframeBurstThenPacesAt2_5xRate)
+{
+	int64_t now_us = 1000000;
+	std::vector<int64_t> sleeps_us;
+	SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::microseconds(now_us));
+	});
+	SetPaceSleepForTesting([&](std::chrono::steady_clock::duration d) {
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+		sleeps_us.push_back(us);
+		now_us += us;
+	});
+
+	// 1 MB/s media rate, 64 KB burst -> pacing rate = 2.5 MB/s (2,500,000 B/s).
+	SetBurstAndMediaRate(64 * 1024, 1000000.0);
+
+	// Off by default: never paces.
+	for (int i = 0; i < 100; ++i)
+	{
+		EXPECT_TRUE(PaceSend(1200));
+	}
+	EXPECT_TRUE(sleeps_us.empty());
+
+	// Enable pacing: initial 64 KB burst goes out immediately without sleeping.
+	EnableSendPacing(true);
+	size_t sent_in_burst = 0;
+	while (sent_in_burst <= 64 * 1024)
+	{
+		EXPECT_TRUE(PaceSend(1200));
+		sent_in_burst += 1200;
+	}
+	EXPECT_TRUE(sleeps_us.empty());
+
+	// Next packets exceed the burst -> must sleep at 2.5 MB/s (1200 B / 2.5 MB/s = 480 us per packet).
+	for (int i = 0; i < 10; ++i)
+	{
+		EXPECT_TRUE(PaceSend(1200));
+	}
+	EXPECT_EQ(sleeps_us.size(), 10u);
+	// After the first overdraw remainder, steady-state sleep per 1200-byte packet is ~480 us.
+	EXPECT_NEAR(static_cast<double>(sleeps_us.back()), 480.0, 20.0);
+}
+
+// <SendPacing>: uses rendition bitrate as a floor so an up-switch is not throttled at the old rung's rate.
+TEST_F(RtcSessionTest, SendPacingHonorsRenditionBitrateFloor)
+{
+	auto v_high = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 8000000);  // 8 Mbps = 1 MB/s
+	auto r_high = std::make_shared<RtcRendition>("high", v_high, nullptr);
+	auto pl		= std::make_shared<RtcPlaylist>("test", "test", cmn::MediaCodecId::Vp8, cmn::MediaCodecId::None);
+	pl->AddRendition(r_high);
+	SetupVideoPlaylistSession(pl, r_high);
+
+	int64_t now_us = 1000000;
+	std::vector<int64_t> sleeps_us;
+	SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::microseconds(now_us));
+	});
+	SetPaceSleepForTesting([&](std::chrono::steady_clock::duration d) {
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+		sleeps_us.push_back(us);
+		now_us += us;
+	});
+
+	// Measured rate is still from an old 2 Mbps rung (250 KB/s), but rendition is 8 Mbps (1 MB/s).
+	// Pacing rate must be 2.5 * 1 MB/s = 2.5 MB/s (480 us / 1200 B), NOT 2.5 * 250 KB/s (1920 us / 1200 B).
+	SetBurstAndMediaRate(64 * 1024, 250000.0);
+	EnableSendPacing(true);
+	for (int i = 0; i < 65; ++i)
+	{
+		EXPECT_TRUE(PaceSend(1200));
+	}
+	ASSERT_FALSE(sleeps_us.empty());
+	EXPECT_NEAR(static_cast<double>(sleeps_us.back()), 480.0, 20.0);
+}
+
+// <VideoShedding>: pinned session on a congested narrow link sheds delta video without advancing
+// video sequence numbers, keeps audio alive, and resumes cleanly at the next keyframe.
+TEST_F(RtcSessionTest, VideoSheddingSkipsDeltaFramesWithoutNumberingAndKeepsAudioAlive)
+{
+	auto v_low	= MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 4000000);
+	auto a_opus = MakeTrack(2, cmn::MediaType::Audio, cmn::MediaCodecId::Opus, 64000);
+	auto r_low	= std::make_shared<RtcRendition>("low", v_low, a_opus);
+	auto pl		= std::make_shared<RtcPlaylist>("test", "test", cmn::MediaCodecId::Vp8, cmn::MediaCodecId::Opus);
+	pl->AddRendition(r_low);
+
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(pl, r_low, wire, true);
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+
+	auto bwe = RtcBandwidthEstimator::Create(session);
+	bwe->SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+	AttachBandwidthEstimator(bwe);
+	EnableVideoShedding(true);
+	SetAutoAbr(false);	// pinned viewer
+	SetBurstAndMediaRate(64 * 1024, 500000.0);
+
+	// Send an initial keyframe so HasSentKeyframe() is armed.
+	auto kf0 = MakeVideoRtp(1, kVideoPayloadType, 10, true);
+	kf0->SetTimestamp(9000);
+	ProcessOutgoingRtp(kf0);
+	ASSERT_TRUE(HasSentKeyframe());
+	const uint16_t seq_after_kf0 = VideoRtpSeqNo();
+	EXPECT_EQ(seq_after_kf0, 1u);
+
+	// Feed TWCC showing queue growing past 200 ms (> 0.1 growth) and link capacity ~1.6 Mbps < 4 Mbps.
+	uint16_t wide_seq = 1;
+	uint8_t fb_seq	  = 0;
+	for (int f = 0; f < 14; ++f)
+	{
+		const uint16_t base = wide_seq;
+		for (int p = 0; p < 5; ++p)
+		{
+			auto pkt = std::make_shared<RtpPacket>();
+			pkt->SetTrackId(1);
+			pkt->SetVideoPacket(true);
+			pkt->SetPayloadType(kVideoPayloadType);
+			pkt->SetTimestamp(static_cast<uint32_t>(18000 + f * 3000));
+			std::vector<uint8_t> buf(1000, 0x55);
+			pkt->SetPayload(buf.data(), buf.size());
+			bwe->OnRtpSent(wide_seq++, pkt, false);
+		}
+		// Queue grows +25 ms per 50 ms frame (growth = 0.5, total queue = 325 ms > 200 ms),
+		// spread = 20 ms over 4048 bytes -> ~1.6 Mbps < 4 Mbps.
+		const int64_t arrival_ms = 64000 + f * 75;
+		const int32_t ref_24	 = static_cast<int32_t>(arrival_ms / 64);
+		int64_t prev_ticks		 = static_cast<int64_t>(ref_24) * 64 * 4;
+		auto writer				 = std::make_shared<TransportCc>();
+		writer->SetSenderSsrc(1);
+		writer->SetMediaSsrc(1000);
+		writer->SetBaseSequenceNumber(base);
+		writer->SetReferenceTime(ref_24);
+		writer->SetFeedbackPacketCount(fb_seq++);
+		for (int p = 0; p < 5; ++p)
+		{
+			const int64_t target_ticks = (arrival_ms + p * 5) * 4;
+			const int32_t delta		   = static_cast<int32_t>(target_ticks - prev_ticks);
+			prev_ticks				   = target_ticks;
+			const uint8_t dsize		   = (delta >= 0 && delta <= 255) ? 1 : 2;
+			ASSERT_TRUE(writer->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(
+				static_cast<uint16_t>(base + p), true, dsize, delta)));
+		}
+		RtcpPacket built;
+		ASSERT_TRUE(built.Build(writer));
+		auto raw = built.GetData();
+		ASSERT_NE(raw, nullptr);
+		RtcpPacket rtcp;
+		size_t block_size = 0;
+		ASSERT_TRUE(rtcp.Parse(raw->GetDataAs<uint8_t>(), raw->GetLength(), block_size));
+		auto parsed = std::make_shared<TransportCc>();
+		ASSERT_TRUE(parsed->Parse(rtcp));
+		bwe->OnTransportCc(parsed);
+		now_ms += 50;
+	}
+
+	ASSERT_GT(bwe->GetQueueDelayMs(), 200);
+	ASSERT_GT(bwe->GetQueueGrowth(), 0.1);
+	ASSERT_LT(bwe->GetLinkCapacityBps(), 4000000.0);
+
+	// Next delta video frame must be shed and MUST NOT advance _video_rtp_sequence_number.
+	const size_t packets_before_shed = wire->rtp_packets.size();
+	auto delta1 = MakeVideoRtp(1, kVideoPayloadType, 11, false);
+	delta1->SetTimestamp(12000);
+	ProcessOutgoingRtp(delta1);
+	EXPECT_TRUE(IsShedding());
+	EXPECT_EQ(VideoRtpSeqNo(), seq_after_kf0);
+	EXPECT_EQ(wire->rtp_packets.size(), packets_before_shed);
+
+	// Audio packets continue flowing while video is shedding!
+	auto audio1 = MakeAudioRtp(2, kAudioPayloadType, 1);
+	audio1->SetTimestamp(4800);
+	ProcessOutgoingRtp(audio1);
+	EXPECT_EQ(wire->rtp_packets.size(), packets_before_shed + 1);
+	EXPECT_EQ(VideoRtpSeqNo(), seq_after_kf0);
+
+	// Next keyframe resumes video seamlessly with the very next video sequence number (no gap!).
+	auto kf1 = MakeVideoRtp(1, kVideoPayloadType, 12, true);
+	kf1->SetTimestamp(15000);
+	ProcessOutgoingRtp(kf1);
+	EXPECT_FALSE(IsShedding());
+	EXPECT_EQ(VideoRtpSeqNo(), static_cast<uint16_t>(seq_after_kf0 + 1));
+	EXPECT_EQ(wire->rtp_packets.size(), packets_before_shed + 2);
+
+	// A delta frame immediately after resume must NOT re-shed on stale pre-resume feedback.
+	auto delta2 = MakeVideoRtp(1, kVideoPayloadType, 13, false);
+	delta2->SetTimestamp(18000);
+	ProcessOutgoingRtp(delta2);
+	EXPECT_FALSE(IsShedding());
+	EXPECT_EQ(VideoRtpSeqNo(), static_cast<uint16_t>(seq_after_kf0 + 2));
+}
+
+// <PlayoutDelay><Adaptive>: raises min to base_rtt + 80 ms on sustained NACKs across 5 distinct
+// seconds when base RTT > 100 ms, rewrites the RTP playout-delay extension, and decays slowly after 60 s quiet.
+TEST_F(RtcSessionTest, AdaptivePlayoutDelayRaisesOnSustainedLossAndDecaysAfterQuiet)
+{
+	auto v1 = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 2000000);
+	auto r1 = std::make_shared<RtcRendition>("r1", v1, nullptr);
+
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+
+	auto bwe = RtcBandwidthEstimator::Create(session);
+	bwe->SetClockForTesting([&]() {
+		return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms));
+	});
+	AttachBandwidthEstimator(bwe);
+	EnableAdaptivePlayoutDelay(50, 200);
+
+	// Seed base RTT = 300 ms via a sent packet + TWCC 300 ms later.
+	{
+		auto pkt = MakeVideoRtp(1, kVideoPayloadType, 1, true);
+		bwe->OnRtpSent(1, pkt, false);
+		now_ms += 300;
+		auto writer = std::make_shared<TransportCc>();
+		writer->SetSenderSsrc(1);
+		writer->SetMediaSsrc(1000);
+		writer->SetBaseSequenceNumber(1);
+		writer->SetReferenceTime(1000);
+		writer->SetFeedbackPacketCount(0);
+		ASSERT_TRUE(writer->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(1, true, 1, 0)));
+		RtcpPacket built;
+		ASSERT_TRUE(built.Build(writer));
+		auto raw = built.GetData();
+		ASSERT_NE(raw, nullptr);
+		RtcpPacket rtcp;
+		size_t block_size = 0;
+		ASSERT_TRUE(rtcp.Parse(raw->GetDataAs<uint8_t>(), raw->GetLength(), block_size));
+		auto parsed = std::make_shared<TransportCc>();
+		ASSERT_TRUE(parsed->Parse(rtcp));
+		bwe->OnTransportCc(parsed);
+	}
+	ASSERT_EQ(bwe->GetBaseRttMs(), 300);
+
+	// A burst of many NACKs within a single second (1-second outage) must NOT raise delay.
+	for (int i = 0; i < 20; ++i)
+	{
+		TriggerAdaptivePlayoutNack();
+		now_ms += 10;
+	}
+	EXPECT_EQ(CurrentPlayoutMinMs(), 50);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 200);
+
+	// NACKs across 4 more distinct seconds (total 5 distinct seconds within 10 s) -> raises to 300 + 80 = 380 ms, max = 580 ms.
+	for (int s = 0; s < 4; ++s)
+	{
+		now_ms += 1000;
+		TriggerAdaptivePlayoutNack();
+	}
+	EXPECT_EQ(CurrentPlayoutMinMs(), 380);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 580);
+
+	// Helper to build a video packet with a playout-delay RTP header extension.
+	auto make_playout_pkt = [](uint16_t seq, uint32_t ts) {
+		auto pkt = MakeVideoRtp(1, kVideoPayloadType, seq, true);
+		pkt->SetTimestamp(ts);
+		RtpHeaderExtensions exts;
+		auto pd = std::make_shared<RtpHeaderExtensionPlayoutDelay>();
+		pd->SetDelayMilliseconds(50, 200);
+		exts.AddExtention(pd);
+		pkt->SetExtensions(exts);
+		return pkt;
+	};
+
+	auto decode_playout_ms = [](const std::shared_ptr<ov::Data> &wire_pkt) -> std::pair<int, int> {
+		if (wire_pkt == nullptr || wire_pkt->GetLength() < 16)
+		{
+			return {-1, -1};
+		}
+		const uint8_t *buf = wire_pkt->GetDataAs<uint8_t>();
+		if ((buf[0] & 0x10) == 0)
+		{
+			return {-1, -1};
+		}
+		size_t offset = 12 + (buf[0] & 0x0F) * 4;
+		if (offset + 4 > wire_pkt->GetLength())
+		{
+			return {-1, -1};
+		}
+		const uint16_t profile = ByteReader<uint16_t>::ReadBigEndian(buf + offset);
+		const size_t ext_bytes = static_cast<size_t>(ByteReader<uint16_t>::ReadBigEndian(buf + offset + 2)) * 4;
+		offset += 4;
+		const size_t end = std::min(wire_pkt->GetLength(), offset + ext_bytes);
+		if (profile == 0xBEDE)
+		{
+			while (offset < end)
+			{
+				const uint8_t hdr = buf[offset];
+				if (hdr == 0)
+				{
+					offset++;
+					continue;
+				}
+				const uint8_t id = hdr >> 4;
+				const size_t len = static_cast<size_t>(hdr & 0x0F) + 1;
+				if (id == 15 || offset + 1 + len > end)
+				{
+					break;
+				}
+				if (id == RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID && len == 3)
+				{
+					const uint32_t val24 = ByteReader<uint24_t>::ReadBigEndian(buf + offset + 1);
+					const int min_ms	 = static_cast<int>((val24 >> 12) & 0xFFF) * 10;
+					const int max_ms	 = static_cast<int>(val24 & 0xFFF) * 10;
+					return {min_ms, max_ms};
+				}
+				offset += 1 + len;
+			}
+		}
+		else if ((profile & 0xFFF0) == 0x1000)
+		{
+			while (offset < end)
+			{
+				const uint8_t id = buf[offset];
+				if (id == 0)
+				{
+					offset++;
+					continue;
+				}
+				if (offset + 2 > end)
+				{
+					break;
+				}
+				const size_t len = buf[offset + 1];
+				if (offset + 2 + len > end)
+				{
+					break;
+				}
+				if (id == RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID && len == 3)
+				{
+					const uint32_t val24 = ByteReader<uint24_t>::ReadBigEndian(buf + offset + 2);
+					const int min_ms	 = static_cast<int>((val24 >> 12) & 0xFFF) * 10;
+					const int max_ms	 = static_cast<int>(val24 & 0xFFF) * 10;
+					return {min_ms, max_ms};
+				}
+				offset += 2 + len;
+			}
+		}
+		return {-1, -1};
+	};
+
+	// Outgoing video packet must carry the raised 380:580 ms playout delay on the wire.
+	ProcessOutgoingRtp(make_playout_pkt(10, 9000));
+	ASSERT_EQ(wire->rtp_packets.size(), 1u);
+	auto [wire_min, wire_max] = decode_playout_ms(wire->rtp_packets.back());
+	EXPECT_EQ(wire_min, 380);
+	EXPECT_EQ(wire_max, 580);
+
+	// Still quiet for 59 s -> must NOT decay yet.
+	now_ms += 59000;
+	ProcessOutgoingRtp(make_playout_pkt(11, 12000));
+	EXPECT_EQ(CurrentPlayoutMinMs(), 380);
+
+	// Past 60 s quiet -> decays by 10 ms every 500 ms back to configured 50:200 ms.
+	now_ms += 2000;
+	ProcessOutgoingRtp(make_playout_pkt(12, 15000));
+	EXPECT_EQ(CurrentPlayoutMinMs(), 370);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 570);
+
+	for (int step = 0; step < 32; ++step)
+	{
+		now_ms += 500;
+		ProcessOutgoingRtp(make_playout_pkt(static_cast<uint16_t>(13 + step), static_cast<uint32_t>(18000 + step * 3000)));
+	}
+	EXPECT_EQ(CurrentPlayoutMinMs(), 50);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 200);
+	auto [final_min, final_max] = decode_playout_ms(wire->rtp_packets.back());
+	EXPECT_EQ(final_min, 50);
+	EXPECT_EQ(final_max, 200);
+}
+
+// Finding 5: Shedding must ignore stale snapshots (> 2 s old), require fresh evidence after a
+// rendition switch, and stay suppressed while an ABR down-switch is pending.
+TEST_F(RtcSessionTest, VideoSheddingRejectsStaleSnapshotAndSuppressesDuringPendingDownSwitch)
+{
+	auto v_high = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 4000000);
+	auto v_low	= MakeTrack(2, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 1000000);
+	auto r_high = std::make_shared<RtcRendition>("high", v_high, nullptr);
+	auto r_low	= std::make_shared<RtcRendition>("low", v_low, nullptr);
+	auto pl		= std::make_shared<RtcPlaylist>("test", "test", cmn::MediaCodecId::Vp8, cmn::MediaCodecId::None);
+	pl->AddRendition(r_high);
+	pl->AddRendition(r_low);
+
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(pl, r_high, wire, false);
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms)); });
+
+	auto bwe = RtcBandwidthEstimator::Create(session);
+	bwe->SetClockForTesting([&]() { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms)); });
+	AttachBandwidthEstimator(bwe);
+	EnableVideoShedding(true);
+	SetAutoAbr(true);
+	SetBurstAndMediaRate(64 * 1024, 500000.0);
+
+	// Send initial keyframe on r_high.
+	auto kf0 = MakeVideoRtp(1, kVideoPayloadType, 10, true);
+	kf0->SetTimestamp(9000);
+	ProcessOutgoingRtp(kf0);
+	ASSERT_TRUE(HasSentKeyframe());
+
+	// Feed congested TWCC on track 1 (queue > 200 ms, growth > 0.1, capacity ~1.6 Mbps < 4 Mbps).
+	uint16_t wide_seq = 1;
+	uint8_t fb_seq	  = 0;
+	auto feed_congested = [&](uint32_t track_id, int count, uint32_t ts_base) {
+		for (int f = 0; f < count; ++f)
+		{
+			const uint16_t base = wide_seq;
+			for (int p = 0; p < 5; ++p)
+			{
+				auto pkt = std::make_shared<RtpPacket>();
+				pkt->SetTrackId(track_id);
+				pkt->SetVideoPacket(true);
+				pkt->SetPayloadType(kVideoPayloadType);
+				pkt->SetTimestamp(static_cast<uint32_t>(ts_base + f * 3000));
+				std::vector<uint8_t> buf(1000, 0x55);
+				pkt->SetPayload(buf.data(), buf.size());
+				bwe->OnRtpSent(wide_seq++, pkt, false);
+			}
+			const int64_t arrival_ms = 64000 + f * 75;
+			const int32_t ref_24	 = static_cast<int32_t>(arrival_ms / 64);
+			int64_t prev_ticks		 = static_cast<int64_t>(ref_24) * 64 * 4;
+			auto writer				 = std::make_shared<TransportCc>();
+			writer->SetSenderSsrc(1);
+			writer->SetMediaSsrc(1000);
+			writer->SetBaseSequenceNumber(base);
+			writer->SetReferenceTime(ref_24);
+			writer->SetFeedbackPacketCount(fb_seq++);
+			for (int p = 0; p < 5; ++p)
+			{
+				const int64_t target_ticks = (arrival_ms + p * 5) * 4;
+				const int32_t delta		   = static_cast<int32_t>(target_ticks - prev_ticks);
+				prev_ticks				   = target_ticks;
+				const uint8_t dsize		   = (delta >= 0 && delta <= 255) ? 1 : 2;
+				ASSERT_TRUE(writer->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(
+					static_cast<uint16_t>(base + p), true, dsize, delta)));
+			}
+			RtcpPacket built;
+			ASSERT_TRUE(built.Build(writer));
+			auto raw = built.GetData();
+			ASSERT_NE(raw, nullptr);
+			RtcpPacket rtcp;
+			size_t block_size = 0;
+			ASSERT_TRUE(rtcp.Parse(raw->GetDataAs<uint8_t>(), raw->GetLength(), block_size));
+			auto parsed = std::make_shared<TransportCc>();
+			ASSERT_TRUE(parsed->Parse(rtcp));
+			bwe->OnTransportCc(parsed);
+			now_ms += 50;
+		}
+	};
+
+	feed_congested(1, 14, 18000);
+	ASSERT_GT(bwe->GetQueueDelayMs(), 200);
+
+	// 1) ABR down-switch is pending (r_high -> r_low): MUST suppress shedding even while waiting for keyframe!
+	if (NextRendition() == nullptr)
+	{
+		ASSERT_TRUE(session->RequestChangeRendition(RtcSession::SwitchOver::LOWER));
+	}
+	ASSERT_EQ(NextRendition(), r_low);
+	auto delta_while_pending = MakeVideoRtp(1, kVideoPayloadType, 11, false);
+	delta_while_pending->SetTimestamp(12000);
+	ProcessOutgoingRtp(delta_while_pending);
+	EXPECT_FALSE(IsShedding());
+
+	// 2) Commit the switch to r_low: pre-switch congestion snapshot from track 1 must NOT trigger shedding!
+	auto kf_low = MakeVideoRtp(2, kVideoPayloadType, 12, true);
+	kf_low->SetTimestamp(15000);
+	ProcessOutgoingRtp(kf_low);
+	ASSERT_EQ(CurrentRendition(), r_low);
+	auto delta_post_switch = MakeVideoRtp(2, kVideoPayloadType, 13, false);
+	delta_post_switch->SetTimestamp(18000);
+	ProcessOutgoingRtp(delta_post_switch);
+	EXPECT_FALSE(IsShedding());
+
+	// 3) Feed congested TWCC on r_low (lowest rung, no lower rendition), then let snapshot go stale (> 2 s):
+	//    stale snapshot must NOT trigger shedding!
+	feed_congested(2, 14, 90000);
+	ASSERT_GT(bwe->GetQueueDelayMs(), 200);
+	now_ms += 2500;	 // > kShedSnapshotMaxAgeMs (2000 ms)
+	auto delta_stale = MakeVideoRtp(2, kVideoPayloadType, 14, false);
+	delta_stale->SetTimestamp(21000);
+	ProcessOutgoingRtp(delta_stale);
+	EXPECT_FALSE(IsShedding());
+}
+
+// Finding 6 & 8: Adaptive playout delay prefers RTCP RR RTT over TWCC base RTT, expires stale RTT
+// after 30 s, and uses a bounded distinct-second ring (at most 16 buckets).
+TEST_F(RtcSessionTest, AdaptivePlayoutDelayPrefersRtcpRrRttAndExpiresAfter30Seconds)
+{
+	auto v1 = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 2000000);
+	auto r1 = std::make_shared<RtcRendition>("r1", v1, nullptr);
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms)); });
+
+	auto bwe = RtcBandwidthEstimator::Create(session);
+	bwe->SetClockForTesting([&]() { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms)); });
+	AttachBandwidthEstimator(bwe);
+	EnableAdaptivePlayoutDelay(50, 200);
+
+	// Seed TWCC base RTT = 300 ms AND RTCP RR RTT = 150 ms.
+	{
+		auto pkt = MakeVideoRtp(1, kVideoPayloadType, 1, true);
+		bwe->OnRtpSent(1, pkt, false);
+		now_ms += 300;
+		auto writer = std::make_shared<TransportCc>();
+		writer->SetSenderSsrc(1);
+		writer->SetMediaSsrc(1000);
+		writer->SetBaseSequenceNumber(1);
+		writer->SetReferenceTime(1000);
+		writer->SetFeedbackPacketCount(0);
+		ASSERT_TRUE(writer->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(1, true, 1, 0)));
+		RtcpPacket built;
+		ASSERT_TRUE(built.Build(writer));
+		RtcpPacket rtcp;
+		size_t block_size = 0;
+		ASSERT_TRUE(rtcp.Parse(built.GetData()->GetDataAs<uint8_t>(), built.GetData()->GetLength(), block_size));
+		auto parsed = std::make_shared<TransportCc>();
+		ASSERT_TRUE(parsed->Parse(rtcp));
+		bwe->OnTransportCc(parsed);
+	}
+	ASSERT_EQ(bwe->GetBaseRttMs(), 300);
+	RecordRtcpRttMs(150);
+
+	// 5 distinct NACK seconds (with many NACKs per second) -> prefers RTCP RR RTT (150 + 80 = 230 ms), NOT TWCC (380 ms).
+	for (int s = 0; s < 5; ++s)
+	{
+		for (int n = 0; n < 10; ++n)
+		{
+			TriggerAdaptivePlayoutNack();
+			now_ms += 10;
+		}
+		now_ms += 900;
+	}
+	EXPECT_EQ(CurrentPlayoutMinMs(), 230);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 430);
+	EXPECT_LE(AdaptiveNackRingCount(), 16u);
+
+	// Advance > 30 s with no fresh RTT samples, then trigger 20 more distinct NACK seconds:
+	// ring stays bounded <= 16 and expired RTT must NOT allow another adaptive raise!
+	now_ms += 35000;
+	for (int s = 0; s < 20; ++s)
+	{
+		TriggerAdaptivePlayoutNack();
+		now_ms += 1000;
+	}
+	EXPECT_LE(AdaptiveNackRingCount(), 16u);
+	// Did NOT jump to TWCC's old 380 ms because both RR RTT and TWCC RTT expired after 30 s.
+	EXPECT_EQ(CurrentPlayoutMinMs(), 230);
+}
+
+// Finding 7 & 9: RTX packets stamp the session's active adaptive playout-delay hint before WHEP
+// extension-id rewrite; when RED+ULPFEC is active, adaptive mutation is suppressed so extension
+// bytes remain consistent with FEC parity; static and adaptive writers agree on non-multiples of 10 ms.
+TEST_F(RtcSessionTest, AdaptivePlayoutDelayStampsRtxBeforeWhepRewriteAndStaysStaticWithUlpfec)
+{
+	auto v1 = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 2000000);
+	auto r1 = std::make_shared<RtcRendition>("r1", v1, nullptr);
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+	SetRtxEnabled(true);
+
+	int64_t now_ms = 100000;
+	SetClockForTesting([&]() { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms)); });
+
+	// Non-multiple of 10 ms (55:205) normalizes identically to 60:210 in both static and adaptive paths.
+	EnableAdaptivePlayoutDelay(55, 205);
+	EXPECT_EQ(CurrentPlayoutMinMs(), 60);
+	EXPECT_EQ(CurrentPlayoutMaxMs(), 210);
+
+	// Raise adaptive playout delay to 300 + 80 = 380:580 ms via RTCP RR RTT.
+	RecordRtcpRttMs(300);
+	for (int s = 0; s < 5; ++s)
+	{
+		TriggerAdaptivePlayoutNack();
+		now_ms += 1000;
+	}
+	ASSERT_EQ(CurrentPlayoutMinMs(), 380);
+	ASSERT_EQ(CurrentPlayoutMaxMs(), 580);
+
+	// Configure WHEP rewrite: RTX PT (97) -> 105, playout-delay ext id (12) -> 9.
+	auto rewrite = std::make_shared<RtcRtpRewriteRule>();
+	rewrite->SetPayloadType(kVideoPayloadType + 1, 105);
+	rewrite->SetExtensionId(true, RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID, 9);
+	session->SetRtpRewriteRule(rewrite);
+
+	// Helper to build an RTX packet carrying static 55:205 playout-delay extension (normalized to 60:210).
+	auto make_rtx_with_static_playout = [](uint16_t orig_seq) {
+		auto base = std::make_shared<RtpPacket>();
+		base->SetTrackId(1);
+		base->SetVideoPacket(true);
+		base->SetPayloadType(kVideoPayloadType);
+		base->SetSequenceNumber(orig_seq);
+		base->SetTimestamp(9000);
+		RtpHeaderExtensions exts;
+		auto pd = std::make_shared<RtpHeaderExtensionPlayoutDelay>();
+		pd->SetDelayMilliseconds(55, 205);
+		exts.AddExtention(pd);
+		base->SetExtensions(exts);
+		uint8_t payload[32] = {0x11};
+		base->SetPayload(payload, sizeof(payload));
+		auto rtx = std::make_shared<RtxRtpPacket>(1001, static_cast<uint8_t>(kVideoPayloadType + 1), *base);
+		rtx->SetOriginalSequenceNumber(orig_seq);
+		return rtx;
+	};
+
+	auto decode_ext_playout_ms = [](const std::shared_ptr<ov::Data> &wire_pkt, uint8_t ext_id) -> std::pair<int, int> {
+		if (wire_pkt == nullptr || wire_pkt->GetLength() < 16)
+		{
+			return {-1, -1};
+		}
+		const uint8_t *buf = wire_pkt->GetDataAs<uint8_t>();
+		if ((buf[0] & 0x10) == 0)
+		{
+			return {-1, -1};
+		}
+		size_t offset = 12 + (buf[0] & 0x0F) * 4;
+		if (offset + 4 > wire_pkt->GetLength())
+		{
+			return {-1, -1};
+		}
+		const uint16_t profile = ByteReader<uint16_t>::ReadBigEndian(buf + offset);
+		const size_t ext_bytes = static_cast<size_t>(ByteReader<uint16_t>::ReadBigEndian(buf + offset + 2)) * 4;
+		offset += 4;
+		const size_t end = std::min(wire_pkt->GetLength(), offset + ext_bytes);
+		if (profile == 0xBEDE)
+		{
+			while (offset < end)
+			{
+				const uint8_t hdr = buf[offset];
+				if (hdr == 0)
+				{
+					offset++;
+					continue;
+				}
+				const uint8_t id = hdr >> 4;
+				const size_t len = static_cast<size_t>(hdr & 0x0F) + 1;
+				if (id == 15 || offset + 1 + len > end)
+				{
+					break;
+				}
+				if (id == ext_id && len == 3)
+				{
+					const uint32_t val24 = ByteReader<uint24_t>::ReadBigEndian(buf + offset + 1);
+					return {static_cast<int>((val24 >> 12) & 0xFFF) * 10, static_cast<int>(val24 & 0xFFF) * 10};
+				}
+				offset += 1 + len;
+			}
+		}
+		else if ((profile & 0xFFF0) == 0x1000)
+		{
+			while (offset < end)
+			{
+				const uint8_t id = buf[offset];
+				if (id == 0)
+				{
+					offset++;
+					continue;
+				}
+				if (offset + 2 > end)
+				{
+					break;
+				}
+				const size_t len = buf[offset + 1];
+				if (offset + 2 + len > end)
+				{
+					break;
+				}
+				if (id == ext_id && len == 3)
+				{
+					const uint32_t val24 = ByteReader<uint24_t>::ReadBigEndian(buf + offset + 2);
+					return {static_cast<int>((val24 >> 12) & 0xFFF) * 10, static_cast<int>(val24 & 0xFFF) * 10};
+				}
+				offset += 2 + len;
+			}
+		}
+		return {-1, -1};
+	};
+
+	// Send RTX on WHEP session: must carry PT 105, rewritten ext id 9, and active 380:580 ms!
+	SendRtxNow(make_rtx_with_static_playout(77), 77);
+	ASSERT_EQ(wire->rtp_packets.size(), 1u);
+	RtpPacket wire_rtx(wire->rtp_packets.back());
+	EXPECT_EQ(wire_rtx.PayloadType(), 105);
+	EXPECT_EQ(ByteReader<uint16_t>::ReadBigEndian(wire_rtx.Payload()), 77u);
+	EXPECT_EQ(decode_ext_playout_ms(wire->rtp_packets.back(), RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID), std::make_pair(-1, -1));
+	EXPECT_EQ(decode_ext_playout_ms(wire->rtp_packets.back(), 9), std::make_pair(380, 580));
+
+	// Now enable RED+ULPFEC parity: adaptive playout-delay mutation MUST be suppressed (keeps static 60:210 ms).
+	session->SetRtpRewriteRule(nullptr);
+	SetRedUlpfec(true, true);
+	wire->rtp_packets.clear();
+	SendRtxNow(make_rtx_with_static_playout(78), 78);
+	ASSERT_EQ(wire->rtp_packets.size(), 1u);
+	EXPECT_EQ(decode_ext_playout_ms(wire->rtp_packets.back(), RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID), std::make_pair(60, 210));
+}
+
+// Finding 11: When the send thread is sleeping in a media pacing wait, an incoming RTX packet
+// wakes the wait immediately, refills tokens from elapsed time, and preempts the waiting media packet.
+TEST_F(RtcSessionTest, SendThreadPacingPreemptsMediaWaitWhenRtxArrives)
+{
+	auto v1	  = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 16000);	 // 16 kbps = 2000 B/s
+	auto r1	  = std::make_shared<RtcRendition>("r1", v1, nullptr);
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+	SetRtxEnabled(true);
+
+	// 64 KiB burst, 2000 B/s media rate -> pacing rate = 5000 B/s (5 B/ms, ~240 ms per 1212 B packet).
+	SetBurstAndMediaRate(64 * 1024, 2000.0);
+	EnableSendPacing(true);
+	StartSendThread();
+
+	auto make_sized_video = [](uint16_t seq, uint32_t ts, size_t payload_bytes) {
+		auto pkt = MakeVideoRtp(1, kVideoPayloadType, seq, seq == 1);
+		pkt->SetTimestamp(ts);
+		std::vector<uint8_t> data(payload_bytes, 0x33);
+		pkt->SetPayload(data.data(), data.size());
+		return pkt;
+	};
+
+	// 55 packets * 1212 B = 66,660 B > 65,536 B burst -> packet #55 sends immediately and overdraws
+	// pacing tokens by ~1,124 B (~225 ms wait before packet #56 can proceed).
+	for (uint16_t i = 1; i <= 55; ++i)
+	{
+		session->SendOutgoingData(std::make_any<std::shared_ptr<RtpPacket>>(make_sized_video(i, 9000 + i * 3000, 1200)));
+	}
+	ASSERT_TRUE(wire->WaitForCount(55, std::chrono::milliseconds(2000)));
+
+	// Enqueue media packet #56 (enters ~225 ms pacing wait in PaceSend).
+	session->SendOutgoingData(std::make_any<std::shared_ptr<RtpPacket>>(make_sized_video(56, 9000 + 56 * 3000, 1200)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	// While media packet #56 is waiting in PaceSend, enqueue an RTX packet (PT = kVideoPayloadType + 1).
+	auto base = make_sized_video(10, 12000, 200);
+	auto rtx  = std::make_shared<RtxRtpPacket>(1001, static_cast<uint8_t>(kVideoPayloadType + 1), *base);
+	rtx->SetOriginalSequenceNumber(10);
+	EnqueueRtxPacket(rtx, 10);
+
+	// Both packets (RTX + waiting media #56) must finish sending.
+	ASSERT_TRUE(wire->WaitForCount(57, std::chrono::milliseconds(2000)));
+	StopSendThread();
+
+	const auto sent = wire->SnapshotPackets();
+	ASSERT_GE(sent.size(), 57u);
+	// Packet index 55 (the 56th wire packet) MUST be the preempting RTX packet, ahead of media #56!
+	RtpPacket pkt_56th(sent[55]);
+	RtpPacket pkt_57th(sent[56]);
+	EXPECT_EQ(pkt_56th.PayloadType(), kVideoPayloadType + 1);
+	EXPECT_EQ(ByteReader<uint16_t>::ReadBigEndian(pkt_56th.Payload()), 10u);
+	EXPECT_EQ(pkt_57th.PayloadType(), kVideoPayloadType);
+}
+
+// Finding 11: Shutdown (StopSendThread) during a long media pacing wait must wake the send thread
+// promptly without waiting for the pacing duration and without sending the waiting media packet.
+TEST_F(RtcSessionTest, SendThreadPacingWakesPromptlyOnShutdownDuringWait)
+{
+	auto v1	  = MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::Vp8, 1600);  // 1.6 kbps = 200 B/s
+	auto r1	  = std::make_shared<RtcRendition>("r1", v1, nullptr);
+	auto wire = std::make_shared<RecordingNode>();
+	SetupRecordingSession(nullptr, r1, wire, false);
+
+	// 64 KiB burst, 200 B/s media rate -> pacing rate = 500 B/s (0.5 B/ms -> ~2.25 s wait after 1124 B overdraw).
+	SetBurstAndMediaRate(64 * 1024, 200.0);
+	EnableSendPacing(true);
+	StartSendThread();
+
+	auto make_sized_video = [](uint16_t seq, uint32_t ts, size_t payload_bytes) {
+		auto pkt = MakeVideoRtp(1, kVideoPayloadType, seq, seq == 1);
+		pkt->SetTimestamp(ts);
+		std::vector<uint8_t> data(payload_bytes, 0x44);
+		pkt->SetPayload(data.data(), data.size());
+		return pkt;
+	};
+
+	// Exhaust 64 KiB burst and overdraw by ~1,124 B -> packet #56 must wait ~2.25 seconds!
+	for (uint16_t i = 1; i <= 55; ++i)
+	{
+		session->SendOutgoingData(std::make_any<std::shared_ptr<RtpPacket>>(make_sized_video(i, 9000 + i * 3000, 1200)));
+	}
+	ASSERT_TRUE(wire->WaitForCount(55, std::chrono::milliseconds(2000)));
+
+	// Enqueue packet #56 which enters the ~2.25 s pacing wait.
+	session->SendOutgoingData(std::make_any<std::shared_ptr<RtpPacket>>(make_sized_video(56, 9000 + 56 * 3000, 1200)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	const auto stop_t0 = std::chrono::steady_clock::now();
+	StopSendThread();
+	const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+							 std::chrono::steady_clock::now() - stop_t0)
+							 .count();
+
+	// Must exit promptly (far below the ~2.25 s pacing wait) and must NOT send packet #56.
+	EXPECT_LT(stop_ms, 500);
+	EXPECT_EQ(wire->SnapshotPackets().size(), 55u);
 }

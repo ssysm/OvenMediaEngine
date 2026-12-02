@@ -524,6 +524,20 @@
 							<Rtx>false</Rtx>
 							<Ulpfec>false</Ulpfec>
 							<JitterBuffer>false</JitterBuffer>
+							<!-- Opt-in, see docs/streaming/webrtc-publishing.md -->
+							<!--
+							<JitterBufferDelay>
+								<Min>20</Min>
+								<Max>500</Max>
+							</JitterBufferDelay>
+							<PlayoutDelay>
+								<Min>50</Min>
+								<Max>200</Max>
+								<Adaptive>false</Adaptive>
+							</PlayoutDelay>
+							-->
+							<SendPacing>false</SendPacing>
+							<VideoShedding>false</VideoShedding>
 							<CreateDefaultPlaylist>true</CreateDefaultPlaylist>
 							<!-- WHEP playback: http(s)://<host>:<Signalling Port>/<app>/<stream>?direction=whep -->
 							<!-- CORS for WHEP requests (all origins are allowed if not set) -->

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -229,7 +230,21 @@ private:
 	// Hands an RTX packet to the send thread, which sends it ahead of queued media
 	void EnqueueRtx(PendingRtx &&pending);
 	void SendQueuedRtx();
+	void SendQueuedRtxLocked();
 	void SendRtx(const PendingRtx &pending);
+	void SendRtxLocked(const PendingRtx &pending);
+	std::chrono::steady_clock::time_point SteadyNow() const;
+	int64_t SteadyNowMs() const;
+	bool HasSentKeyframe() const;
+	enum class PaceResult
+	{
+		Proceed,
+		PreemptedByRtx,
+		Stopped
+	};
+	PaceResult PaceSend(size_t bytes, bool allow_rtx_preempt = false);
+	// Whether this video packet is shed (see kShedQueueDelayMs)
+	bool ShedVideo(const std::shared_ptr<const RtpPacket> &packet, bool is_fec, bool is_key_media);
 	void UpdateMediaRateSample(size_t bytes);
 	bool IsSupersededByKeyframe(uint64_t packet_index) const;
 	// Single send-side 1x RTX token bucket shared by repairs and padding replays.
@@ -318,11 +333,100 @@ private:
 	static constexpr uint64_t kMinRtxBurstBytes = 64 * 1024;
 	std::atomic<uint64_t> _rtx_burst_bytes{0};
 	std::atomic<double> _media_bytes_per_second{0.0};
+	// The same, from windows in which no video was shed: what the stream needs, for kShedCapacity. A shed
+	// lowers the measured rate for seconds, and against it a link of 0.8x the stream looked wide enough
+	// to stop shedding: it dropped packets of every frame for ~4 s per GOP.
+	double _unshed_media_bytes_per_second = 0.0;
+	bool _shed_in_media_window = false;
 	uint64_t _media_bytes_in_window = 0;
 	std::chrono::steady_clock::time_point _media_window_start{};
 	std::mutex _rtx_budget_mutex;
 	double _rtx_tokens = 0.0;
 	std::chrono::steady_clock::time_point _rtx_refilled_at{};
+
+	// Send pacing, a token bucket over all this session sends (send thread only). A burst up to the
+	// largest keyframe still goes out at once, as before. A bigger one is spread at kPacingFactor times
+	// the session's media rate, so a bottleneck queue on the path does not drop it: the NACK answer
+	// after an outage, or a backlog released after an ingest stall. Until a keyframe and a second of
+	// media have been measured, nothing is paced.
+	// Only with <SendPacing>.
+	bool _send_pacing_enabled = false;
+	static constexpr double kPacingFactor = 2.5;  // libwebrtc's pacing factor
+	static constexpr uint64_t kMinPacingBurstBytes = kMinRtxBurstBytes;
+	double _pacing_tokens = 0.0;
+	std::chrono::steady_clock::time_point _pacing_refilled_at{};
+
+	// Frame shedding (send thread only), for a session with no lower rung to switch to: pinned with
+	// ?rendition=, or auto ABR on its lowest rung. When the queue in front of the receiver
+	// (RtcBandwidthEstimator::GetQueueDelayMs) exceeds kShedQueueDelayMs while the link carries less than
+	// this session sends (the queue grows by more than kShedQueueGrowth, GetQueueGrowth, or over
+	// kShedLoss of the packets are lost, GetRecentLoss: a full drop-tail queue stops growing), video stops
+	// at the next delta frame and resumes at the next keyframe. Shed frames are dropped before this session
+	// numbers them, so the receiver sees no gap and asks for nothing; audio continues uninterrupted.
+	static constexpr int64_t kShedQueueDelayMs	  = 200;
+	static constexpr double kShedQueueGrowth	  = 0.1;
+	static constexpr double kShedLoss			  = 0.05;
+	static constexpr double kShedCapacity		  = 1.0;
+	static constexpr int64_t kShedSnapshotMaxAgeMs = 2000;
+	std::atomic<int64_t> _shed_evidence_since_ms{0};
+	// Only with <VideoShedding>.
+	bool _video_shedding_enabled = false;
+	bool _shedding = false;
+	uint32_t _last_sent_video_timestamp = 0;
+	uint64_t _shed_frames = 0;
+	uint64_t _shed_episodes = 0;
+
+	// Adaptive playout delay (with <PlayoutDelay><Adaptive>). A session that keeps NACKing (in
+	// kAdaptivePlayoutMinNackSeconds different seconds of kAdaptivePlayoutWindowMs) on a path whose
+	// repair RTT (preferring RTCP RR RTT, falling back to TWCC base RTT; rolling minimum expiring
+	// after kAdaptivePlayoutRttWindowMs) exceeds kAdaptivePlayoutMinRepairMs raises the minimum for
+	// its own viewer to that RTT plus kAdaptivePlayoutMarginMs. The maximum keeps
+	// kAdaptivePlayoutMaxHeadroomMs over it. Decays back down slowly after kAdaptivePlayoutQuietMs
+	// without NACKs. Disabled when ULPFEC parity is active so extension bytes match FEC parity.
+	static constexpr int64_t kAdaptivePlayoutWindowMs		 = 10000;
+	static constexpr size_t kAdaptivePlayoutMinNackSeconds	 = 5;
+	static constexpr size_t kAdaptivePlayoutNackRingSize	 = 16;
+	static constexpr int64_t kAdaptivePlayoutRttWindowMs	 = 30000;
+	static constexpr int kAdaptivePlayoutMarginMs			 = 80;
+	static constexpr int64_t kAdaptivePlayoutMinRepairMs	 = 100;
+	static constexpr int kAdaptivePlayoutMaxHeadroomMs		 = 200;
+	static constexpr int kAdaptivePlayoutCapMs				 = 1500;
+	static constexpr int64_t kAdaptivePlayoutQuietMs		 = 60000;
+	static constexpr int kAdaptivePlayoutStepMs				 = 10;
+	static constexpr int64_t kAdaptivePlayoutStepIntervalMs	 = 500;
+	bool IsAdaptivePlayoutDelayActive() const
+	{
+		return _playout_delay_negotiated && ((_red_enabled && _ulpfec_enabled) == false);
+	}
+	void RecordRtcpRttMs(int64_t rtt_ms);
+	int64_t GetAdaptiveRepairRttMsUnlocked(int64_t now_ms);
+	void UpdateAdaptivePlayoutDelay();
+	void SetAdaptivePlayoutMinUnlocked(int min_ms, size_t nack_seconds);
+	void ApplyAdaptivePlayoutDelay(const std::shared_ptr<RtpPacket> &rtp_packet, bool allow_decay = true);
+	bool SetPlayoutDelay(const std::shared_ptr<RtpPacket> &rtp_packet, int min_ms, int max_ms);
+	// <PlayoutDelay><Adaptive> is on and the peer took the extension: the session writes its own delay
+	bool _playout_delay_negotiated = false;
+	int _config_playout_min_ms = 0;
+	int _config_playout_max_ms = 0;
+	std::mutex _playout_delay_mutex;
+	struct NackSecondBucket
+	{
+		bool valid		= false;
+		int64_t second	= 0;
+		int64_t last_ms = 0;
+	};
+	std::array<NackSecondBucket, kAdaptivePlayoutNackRingSize> _nack_second_ring{};	// guarded by _playout_delay_mutex
+	size_t _nack_second_ring_head  = 0;												// guarded by _playout_delay_mutex
+	size_t _nack_second_ring_count = 0;												// guarded by _playout_delay_mutex
+	std::deque<std::pair<int64_t, int64_t>> _rtcp_rtt_samples;						// (sample_ms, rtt_ms), guarded by _playout_delay_mutex
+	std::atomic<int64_t> _last_nack_ms{0};
+	int64_t _last_playout_step_ms = 0;  // guarded by _playout_delay_mutex
+	std::atomic<int> _playout_min_ms{0};
+	std::atomic<int> _playout_max_ms{0};
+
+	// Optional deterministic hooks for unit tests (unset in production).
+	std::function<std::chrono::steady_clock::time_point()> _clock_for_testing;
+	std::function<void(std::chrono::steady_clock::duration)> _pace_sleep_for_testing;
 
 	// Keyframe send-drain instrumentation (seq assigned here → HOL freezes).
 	bool _kf_drain_active		= false;
@@ -378,6 +482,7 @@ private:
 
 	std::shared_ptr<const RtcRendition> _current_rendition = nullptr;
 	std::shared_ptr<const RtcRendition> _next_rendition = nullptr;
+	std::optional<RtcBandwidthEstimator::SwitchDirection> _pending_switch_direction;
 	bool _demand_closed = false;
 	mutable std::shared_mutex _change_rendition_lock;
 

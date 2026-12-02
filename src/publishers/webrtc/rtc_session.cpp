@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <thread>
@@ -21,6 +22,7 @@
 #include "modules/rtp_rtcp/rtcp_info/nack.h"
 #include "modules/rtp_rtcp/rtcp_info/remb.h"
 #include "modules/rtp_rtcp/rtcp_info/transport_cc.h"
+#include "modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_playout_delay.h"
 #include "modules/rtp_rtcp/ulpfec_generator.h"
 #include "rtc_application.h"
 #include "rtc_common_types.h"
@@ -284,10 +286,41 @@ bool RtcSession::Start()
 			NegotiateVideoCapabilities(*peer_media_desc);
 
 			_video_transport_cc_enabled = media_transport_cc_enabled;
+
+			auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream());
+			// <PlayoutDelay><Adaptive>: this session sets its own delay (see UpdateAdaptivePlayoutDelay).
+			// When RED+ULPFEC parity is active, keep the stream's static playout-delay bytes untouched so
+			// per-session header extension mutations do not disagree with the stream-level ULPFEC parity.
+			if (rtc_stream != nullptr && rtc_stream->IsAdaptivePlayoutDelayEnabled() &&
+				peer_media_desc->GetExtmapItem(RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID).IsEmpty() == false)
+			{
+				const auto norm = RtpHeaderExtensionPlayoutDelay::NormalizeMilliseconds(
+					rtc_stream->GetPlayoutDelayMin(), rtc_stream->GetPlayoutDelayMax());
+				_config_playout_min_ms = norm.min_ms;
+				_config_playout_max_ms = norm.max_ms;
+				_playout_min_ms.store(_config_playout_min_ms, std::memory_order_relaxed);
+				_playout_max_ms.store(_config_playout_max_ms, std::memory_order_relaxed);
+
+				if (_red_enabled && _ulpfec_enabled)
+				{
+					logtd("Session %u negotiated ULPFEC: keeping static PlayoutDelay %d:%d ms to preserve FEC parity",
+						  GetId(), _config_playout_min_ms, _config_playout_max_ms);
+				}
+				else
+				{
+					_playout_delay_negotiated = true;
+				}
+			}
 		}
 
 		transport_cc_enabled = transport_cc_enabled || media_transport_cc_enabled;
 		remb_enabled = remb_enabled || media_remb_enabled;
+	}
+
+	if (auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream()); rtc_stream != nullptr)
+	{
+		_send_pacing_enabled	= rtc_stream->IsSendPacingEnabled();
+		_video_shedding_enabled = rtc_stream->IsVideoSheddingEnabled();
 	}
 
 	// Init bandwidth estimator
@@ -698,6 +731,8 @@ bool RtcSession::RequestChangeRendition(const ov::String &rendition_name)
 	}
 
 	std::shared_ptr<const RtcRendition> adopted_rendition;
+	std::optional<RtcBandwidthEstimator::SwitchDirection> adopted_dir;
+	std::optional<RtcBandwidthEstimator::SwitchDirection> cancelled_dir;
 	{
 		std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
 		if (_demand_closed)
@@ -710,33 +745,58 @@ bool RtcSession::RequestChangeRendition(const ov::String &rendition_name)
 			if (_next_rendition != nullptr)
 			{
 				_next_rendition = nullptr;
+				cancelled_dir	= _pending_switch_direction;
+				_pending_switch_direction.reset();
 				PublishTrackDemandUnlocked();
 			}
 			logtt("The rendition (%s) is already selected", rendition_name.CStr());
-			return true;
+			// Release lock before notifying estimator below.
 		}
-
 		// Before any selected video has been sent (or when video is rejected / audio-only),
 		// adopt immediately. Auto-playlist sessions otherwise all start on
 		// GetFirstRendition() (often Bypass) until the first keyframe after
 		// change_rendition — N viewers briefly force N× the top rung onto the wire.
-		if ((_video_payload_type == 0) ||
-			(_has_sent_video_packet.load(std::memory_order_acquire) == false && _next_rendition == nullptr))
+		else if ((_video_payload_type == 0) ||
+				 (_has_sent_video_packet.load(std::memory_order_acquire) == false && _next_rendition == nullptr))
 		{
-			_current_rendition = rendition;
-			_next_rendition	   = nullptr;
-			adopted_rendition  = _current_rendition;
+			const auto prev_rendition = _current_rendition;
+			_current_rendition		  = rendition;
+			_next_rendition			  = nullptr;
+			_pending_switch_direction.reset();
+			adopted_rendition = _current_rendition;
+			adopted_dir		  = (prev_rendition != nullptr && rendition->GetBitrates() > prev_rendition->GetBitrates())
+									? RtcBandwidthEstimator::SwitchDirection::Upgrade
+									: RtcBandwidthEstimator::SwitchDirection::Downgrade;
 			PublishTrackDemandUnlocked();
 		}
 		else
 		{
-			_next_rendition = rendition;
+			_next_rendition			  = rendition;
+			_pending_switch_direction = (_current_rendition != nullptr && rendition->GetBitrates() > _current_rendition->GetBitrates())
+											? RtcBandwidthEstimator::SwitchDirection::Upgrade
+											: RtcBandwidthEstimator::SwitchDirection::Downgrade;
 			PublishTrackDemandUnlocked();
+		}
+	}
+
+	if (cancelled_dir.has_value())
+	{
+		if (auto bwe = _bandwidth_estimator; bwe != nullptr)
+		{
+			bwe->OnRenditionSwitchRejected(*cancelled_dir);
 		}
 	}
 
 	if (adopted_rendition != nullptr)
 	{
+		_shed_evidence_since_ms.store(SteadyNowMs(), std::memory_order_release);
+		if (adopted_dir.has_value())
+		{
+			if (auto bwe = _bandwidth_estimator; bwe != nullptr)
+			{
+				bwe->OnRenditionSwitchCommitted(*adopted_dir);
+			}
+		}
 		SendRenditionChanged(adopted_rendition);
 		logti("Session %u adopted rendition %s immediately",
 			  GetId(), rendition_name.CStr());
@@ -775,7 +835,10 @@ bool RtcSession::RequestChangeRendition(SwitchOver switch_over)
 		return false;
 	}
 
-	_next_rendition = next_rendition;
+	_next_rendition			  = next_rendition;
+	_pending_switch_direction = (switch_over == SwitchOver::HIGHER)
+									? RtcBandwidthEstimator::SwitchDirection::Upgrade
+									: RtcBandwidthEstimator::SwitchDirection::Downgrade;
 	PublishTrackDemandUnlocked();
 
 	return true;
@@ -793,8 +856,25 @@ bool RtcSession::SetAutoAbr(bool auto_abr)
 
 void RtcSession::OnSignal(const std::shared_ptr<RtcBandwidthEstimatorSignal> &signal)
 {
+	if (signal == nullptr)
+	{
+		return;
+	}
+
+	auto bwe = _bandwidth_estimator;
 	if (_auto_abr.load(std::memory_order_acquire) == false)
 	{
+		if (bwe != nullptr)
+		{
+			if (signal->GetState() == RtcBandwidthEstimatorSignal::State::OverUse)
+			{
+				bwe->OnRenditionSwitchRejected(RtcBandwidthEstimator::SwitchDirection::Downgrade);
+			}
+			else if (signal->GetState() == RtcBandwidthEstimatorSignal::State::UnderUse)
+			{
+				bwe->OnRenditionSwitchRejected(RtcBandwidthEstimator::SwitchDirection::Upgrade);
+			}
+		}
 		return;
 	}
 
@@ -802,10 +882,18 @@ void RtcSession::OnSignal(const std::shared_ptr<RtcBandwidthEstimatorSignal> &si
 	{
 		if (RequestChangeRendition(SwitchOver::LOWER) == true)
 		{
+			if (bwe != nullptr)
+			{
+				bwe->OnRenditionSwitchRequested(RtcBandwidthEstimator::SwitchDirection::Downgrade);
+			}
 			logtd("Bandwidth OverUse detected. Requested to lower the rendition.");
 		}
 		else
 		{
+			if (bwe != nullptr)
+			{
+				bwe->OnRenditionSwitchRejected(RtcBandwidthEstimator::SwitchDirection::Downgrade);
+			}
 			logtd("Bandwidth OverUse detected. But there is no lower rendition or changing state.");
 			return;
 		}
@@ -817,10 +905,18 @@ void RtcSession::OnSignal(const std::shared_ptr<RtcBandwidthEstimatorSignal> &si
 	{
 		if (RequestChangeRendition(SwitchOver::HIGHER) == true)
 		{
+			if (bwe != nullptr)
+			{
+				bwe->OnRenditionSwitchRequested(RtcBandwidthEstimator::SwitchDirection::Upgrade);
+			}
 			logtd("Bandwidth UnderUse detected. Requested to higher the rendition.");
 		}
 		else
 		{
+			if (bwe != nullptr)
+			{
+				bwe->OnRenditionSwitchRejected(RtcBandwidthEstimator::SwitchDirection::Upgrade);
+			}
 			logtd("Bandwidth UnderUse detected. But there is no higher rendition or changing state.");
 			return;
 		}
@@ -955,6 +1051,7 @@ void RtcSession::OnMessageReceived(const std::any &message)
 void RtcSession::ChangeRendition(const std::shared_ptr<const RtcRendition> &expected_next)
 {
 	std::shared_ptr<const RtcRendition> committed_rendition;
+	RtcBandwidthEstimator::SwitchDirection committed_dir = RtcBandwidthEstimator::SwitchDirection::Downgrade;
 	{
 		std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
 
@@ -966,13 +1063,21 @@ void RtcSession::ChangeRendition(const std::shared_ptr<const RtcRendition> &expe
 		if (_next_rendition == _current_rendition)
 		{
 			_next_rendition = nullptr;
+			_pending_switch_direction.reset();
 			PublishTrackDemandUnlocked();
 			logtt("The rendition is already selected");
 			return;
 		}
 
+		const auto prev_rendition = _current_rendition;
+		committed_dir			  = _pending_switch_direction.value_or(
+			(prev_rendition != nullptr && _next_rendition->GetBitrates() > prev_rendition->GetBitrates())
+				? RtcBandwidthEstimator::SwitchDirection::Upgrade
+				: RtcBandwidthEstimator::SwitchDirection::Downgrade);
+
 		_current_rendition	= _next_rendition;
 		_next_rendition		= nullptr;
+		_pending_switch_direction.reset();
 		committed_rendition = _current_rendition;
 
 		PublishTrackDemandUnlocked();
@@ -980,6 +1085,12 @@ void RtcSession::ChangeRendition(const std::shared_ptr<const RtcRendition> &expe
 
 	if (committed_rendition != nullptr)
 	{
+		// Require fresh post-switch congestion evidence before video shedding can act.
+		_shed_evidence_since_ms.store(SteadyNowMs(), std::memory_order_release);
+		if (auto bwe = _bandwidth_estimator; bwe != nullptr)
+		{
+			bwe->OnRenditionSwitchCommitted(committed_dir);
+		}
 		SendRenditionChanged(committed_rendition);
 	}
 }
@@ -1015,6 +1126,16 @@ void RtcSession::SetNextRendition(const std::shared_ptr<const RtcRendition> &ren
 		return;
 	}
 	_next_rendition = rendition;
+	if (rendition == nullptr)
+	{
+		_pending_switch_direction.reset();
+	}
+	else if (_current_rendition != nullptr)
+	{
+		_pending_switch_direction = (rendition->GetBitrates() > _current_rendition->GetBitrates())
+										? RtcBandwidthEstimator::SwitchDirection::Upgrade
+										: RtcBandwidthEstimator::SwitchDirection::Downgrade;
+	}
 	// Demand the target rung immediately so it is packetized before the
 	// keyframe switch (ChangeRendition) completes.
 	PublishTrackDemandUnlocked();
@@ -1280,6 +1401,15 @@ void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_pa
 	const bool is_fec		= session_packet->IsUlpfec();
 	const bool is_key_media = is_video && session_packet->IsKeyframe() && (is_fec == false);
 
+	if (is_video && ShedVideo(session_packet, is_fec, is_key_media))
+	{
+		if (_kf_drain_active && session_packet->Timestamp() != _kf_drain_timestamp)
+		{
+			FinishKeyframeDrain("shed");
+		}
+		return;
+	}
+
 	// Start/extend keyframe drain window (media + trailing FEC of same timestamp).
 	if (is_key_media && session_packet->IsFirstPacketOfFrame())
 	{
@@ -1332,14 +1462,30 @@ void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_pa
 
 	bool media_transport_cc_enabled = false;
 	uint16_t mapped_fec_sn_base		= 0;
-	if (is_video)
+	if (is_video && is_fec && RemapFecSnBase(*send_packet, mapped_fec_sn_base) == false)
 	{
-		if (is_fec && RemapFecSnBase(*send_packet, mapped_fec_sn_base) == false)
+		// Its protected packets are not where its mask says in this session's numbering: a receiver
+		// would recover the wrong packet. Not sent, so it takes no sequence number either.
+		return;
+	}
+
+	while (true)
+	{
+		const auto pace = PaceSend(send_packet->GetDataLength(), /*allow_rtx_preempt=*/true);
+		if (pace == PaceResult::Stopped)
 		{
-			// Its protected packets are not where its mask says in this session's numbering: a receiver
-			// would recover the wrong packet. Not sent, so it takes no sequence number either.
 			return;
 		}
+		if (pace == PaceResult::PreemptedByRtx)
+		{
+			SendQueuedRtxLocked();
+			continue;
+		}
+		break;
+	}
+
+	if (is_video)
+	{
 		_video_sequence_map[origin_sequence_number % kSequenceMapSize] = {
 			send_packet->GetTrackId(), origin_sequence_number, _video_rtp_sequence_number, true, is_fec};
 		send_packet->SetSequenceNumber(_video_rtp_sequence_number++);
@@ -1365,6 +1511,11 @@ void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_pa
 	}
 
 	SetAbsSendTime(send_packet, ov::Clock::NowMSec());
+
+	if (IsAdaptivePlayoutDelayActive() && is_video)
+	{
+		ApplyAdaptivePlayoutDelay(send_packet, /*allow_decay=*/true);
+	}
 
 	// WHEP: into the player's payload types and extension ids (after the extensions above are written)
 	if (_rtp_rewrite_rule != nullptr)
@@ -1561,10 +1712,8 @@ bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packe
 					if (_pending_keyframe_active && _pending_keyframe_all_sent)
 					{
 						_newest_keyframe_packet_index = _pending_keyframe_start_index;
-						_newest_keyframe_sent_ms	  = std::chrono::duration_cast<std::chrono::milliseconds>(
-															std::chrono::steady_clock::now().time_since_epoch())
-															.count();
-						_has_sent_keyframe = true;
+						_newest_keyframe_sent_ms	  = SteadyNowMs();
+						_has_sent_keyframe			  = true;
 					}
 					_pending_keyframe_active   = false;
 					_pending_keyframe_all_sent = false;
@@ -1660,6 +1809,10 @@ bool RtcSession::ProcessReceiverReport(const std::shared_ptr<RtcpInfo> &rtcp_inf
 		if (auto rtt = _rtp_rtcp->ComputeRttFromReceiverReport(rr); rtt.has_value())
 		{
 			_rtcp_rtt_seconds.store(*rtt, std::memory_order_relaxed);
+			if (*rtt >= 0.0)
+			{
+				RecordRtcpRttMs(static_cast<int64_t>(std::llround(*rtt * 1000.0)));
+			}
 		}
 	}
 
@@ -1688,6 +1841,7 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 	}
 
 	static const bool debug_rtx = std::getenv("OME_DEBUG_RTX") != nullptr;
+	bool had_eligible_nack		= false;
 
 	// Retransmission — do not return after the first hit (old bug left the rest
 	// of the NACK list unretransmitted).
@@ -1710,6 +1864,8 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 		{
 			continue;
 		}
+
+		had_eligible_nack = true;
 
 		if (IsSupersededByKeyframe(sent_log->_packet_index))
 		{
@@ -1757,12 +1913,33 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 		EnqueueRtx(PendingRtx{std::move(copy_rtx_packet), sent_log->_packet_index, sent_log->_sequence_number, false});
 	}
 
+	if (had_eligible_nack && IsAdaptivePlayoutDelayActive())
+	{
+		UpdateAdaptivePlayoutDelay();
+	}
+
 	return true;
+}
+
+std::chrono::steady_clock::time_point RtcSession::SteadyNow() const
+{
+	return _clock_for_testing ? _clock_for_testing() : std::chrono::steady_clock::now();
+}
+
+int64_t RtcSession::SteadyNowMs() const
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(SteadyNow().time_since_epoch()).count();
+}
+
+bool RtcSession::HasSentKeyframe() const
+{
+	std::shared_lock<std::shared_mutex> lock(_rtp_record_map_lock);
+	return _has_sent_keyframe;
 }
 
 void RtcSession::UpdateMediaRateSample(size_t bytes)
 {
-	const auto now			  = std::chrono::steady_clock::now();
+	const auto now			  = SteadyNow();
 	const double current_rate = _media_bytes_per_second.load(std::memory_order_relaxed);
 	if (_media_bytes_in_window == 0 && current_rate == 0.0)
 	{
@@ -1775,9 +1952,394 @@ void RtcSession::UpdateMediaRateSample(size_t bytes)
 		const double sample	   = static_cast<double>(_media_bytes_in_window) / window_s;
 		const double next_rate = (current_rate == 0.0) ? sample : (0.75 * current_rate + 0.25 * sample);
 		_media_bytes_per_second.store(next_rate, std::memory_order_relaxed);
+		if (_shed_in_media_window == false)
+		{
+			_unshed_media_bytes_per_second = (_unshed_media_bytes_per_second == 0.0)
+												 ? sample
+												 : (0.75 * _unshed_media_bytes_per_second + 0.25 * sample);
+		}
+		_shed_in_media_window  = _shedding;
 		_media_bytes_in_window = 0;
 		_media_window_start	   = now;
 	}
+}
+
+RtcSession::PaceResult RtcSession::PaceSend(size_t bytes, bool allow_rtx_preempt)
+{
+	const uint64_t burst_bytes = _rtx_burst_bytes.load(std::memory_order_relaxed);
+	const double media_rate	   = _media_bytes_per_second.load(std::memory_order_relaxed);
+	if (_send_pacing_enabled == false || burst_bytes == 0 || media_rate <= 0.0)
+	{
+		return PaceResult::Proceed;
+	}
+
+	// Not below the current rendition's own bitrate: just after an up-switch the measured rate is still the
+	// old rung's, and pacing the new one at it throttled it (and the bandwidth estimator measured the pacer)
+	const auto rendition					= GetCurrentRendition();
+	const double rendition_bytes_per_second = (rendition != nullptr) ? static_cast<double>(rendition->GetBitrates()) / 8.0 : 0.0;
+	const double rate						= kPacingFactor * std::max(media_rate, rendition_bytes_per_second);
+	const double burst						= static_cast<double>(std::max(burst_bytes, kMinPacingBurstBytes));
+
+	auto refill = [this, rate, burst]() {
+		const auto now = SteadyNow();
+		if (_pacing_refilled_at == std::chrono::steady_clock::time_point{})
+		{
+			_pacing_tokens = burst;
+		}
+		else
+		{
+			const double elapsed_s = std::max(0.0, std::chrono::duration<double>(now - _pacing_refilled_at).count());
+			_pacing_tokens		   = std::min(burst, _pacing_tokens + rate * elapsed_s);
+		}
+		_pacing_refilled_at = now;
+	};
+
+	refill();
+
+	while (_pacing_tokens < 0.0)
+	{
+		if (allow_rtx_preempt)
+		{
+			std::lock_guard<std::mutex> lock(_send_queue_mutex);
+			if (_pace_sleep_for_testing == nullptr && _send_queue_open == false)
+			{
+				return PaceResult::Stopped;
+			}
+			if (_rtx_queue.empty() == false)
+			{
+				return PaceResult::PreemptedByRtx;
+			}
+		}
+
+		const auto wait_us = static_cast<int64_t>(std::ceil((-_pacing_tokens / rate) * 1.0e6));
+		if (wait_us <= 0)
+		{
+			break;
+		}
+		const auto wait_duration = std::chrono::microseconds(wait_us);
+
+		if (_pace_sleep_for_testing)
+		{
+			const auto before_wait = SteadyNow();
+			_pace_sleep_for_testing(wait_duration);
+			refill();
+			if (SteadyNow() <= before_wait)
+			{
+				// Defensive guard if a test sleep hook does not advance the test clock.
+				_pacing_tokens = std::max(0.0, _pacing_tokens);
+				break;
+			}
+		}
+		else
+		{
+			std::unique_lock<std::mutex> lock(_send_queue_mutex);
+			const bool woken = _send_queue_cv.wait_for(lock, wait_duration, [this, allow_rtx_preempt]() {
+				return (_send_queue_open == false) || (allow_rtx_preempt && (_rtx_queue.empty() == false));
+			});
+			const bool stopped = (_send_queue_open == false);
+			const bool has_rtx = allow_rtx_preempt && (_rtx_queue.empty() == false);
+			lock.unlock();
+
+			// Refill from actual elapsed time on every wake (early preemption, stop, or timeout).
+			refill();
+
+			if (stopped)
+			{
+				return PaceResult::Stopped;
+			}
+			if (woken && has_rtx)
+			{
+				return PaceResult::PreemptedByRtx;
+			}
+		}
+	}
+
+	// Re-check RTX queue before committing to send media.
+	if (allow_rtx_preempt)
+	{
+		std::lock_guard<std::mutex> lock(_send_queue_mutex);
+		if (_pace_sleep_for_testing == nullptr && _send_queue_open == false)
+		{
+			return PaceResult::Stopped;
+		}
+		if (_rtx_queue.empty() == false)
+		{
+			return PaceResult::PreemptedByRtx;
+		}
+	}
+
+	// The packet may overdraw: the next one waits for it
+	_pacing_tokens -= static_cast<double>(bytes);
+	return PaceResult::Proceed;
+}
+
+bool RtcSession::ShedVideo(const std::shared_ptr<const RtpPacket> &packet, bool is_fec, bool is_key_media)
+{
+	if (_video_shedding_enabled == false)
+	{
+		return false;
+	}
+	if (is_fec == false && packet->IsFirstPacketOfFrame())
+	{
+		if (is_key_media)
+		{
+			if (_shedding)
+			{
+				logtd("RtcShed session=%u resumed at a keyframe after %" PRIu64 " frame(s) (episode %" PRIu64 ")", GetId(), _shed_frames, _shed_episodes);
+				_shed_evidence_since_ms.store(SteadyNowMs(), std::memory_order_release);
+			}
+			_shedding = false;
+		}
+		else if (_shedding == false && _bandwidth_estimator != nullptr && HasSentKeyframe())
+		{
+			const auto snap				   = _bandwidth_estimator->GetCongestionSnapshot();
+			const int64_t now_ms		   = SteadyNowMs();
+			const int64_t evidence_since   = _shed_evidence_since_ms.load(std::memory_order_acquire);
+
+			std::shared_ptr<const RtcRendition> rendition;
+			std::shared_ptr<const RtcRendition> next_rendition;
+			std::optional<RtcBandwidthEstimator::SwitchDirection> pending_dir;
+			{
+				std::shared_lock<std::shared_mutex> change_lock(_change_rendition_lock);
+				rendition	   = _current_rendition;
+				next_rendition = _next_rendition;
+				pending_dir	   = _pending_switch_direction;
+			}
+
+			const uint32_t current_video_track_id = (rendition != nullptr && rendition->GetVideoTrack() != nullptr)
+														? rendition->GetVideoTrack()->GetId()
+														: 0;
+			const bool snapshot_fresh = snap.valid &&
+										snap.updated_at_ms > 0 &&
+										(now_ms - snap.updated_at_ms) <= kShedSnapshotMaxAgeMs &&
+										snap.sample_send_ms >= evidence_since &&
+										snap.updated_at_ms >= evidence_since &&
+										(current_video_track_id == 0 || snap.track_id == 0 || snap.track_id == current_video_track_id);
+
+			if (snapshot_fresh)
+			{
+				// Suppress shedding while an ABR/manual down-switch is pending OR while auto ABR can still switch down.
+				const bool down_switch_pending = (next_rendition != nullptr) &&
+												 ((pending_dir.has_value() && *pending_dir == RtcBandwidthEstimator::SwitchDirection::Downgrade) ||
+												  (rendition != nullptr && next_rendition->GetBitrates() < rendition->GetBitrates()));
+				const bool can_switch_down = down_switch_pending ||
+											 (_auto_abr.load(std::memory_order_acquire) &&
+											  next_rendition == nullptr &&
+											  rendition != nullptr &&
+											  _playlist != nullptr &&
+											  _playlist->GetNextLowerBitrateRendition(rendition) != nullptr);
+				// OME_TEST_SHED_QUEUE_MS overrides the threshold, to measure it (0: never shed)
+				static const int64_t shed_queue_ms = std::getenv("OME_TEST_SHED_QUEUE_MS") ? std::atoll(std::getenv("OME_TEST_SHED_QUEUE_MS")) : kShedQueueDelayMs;
+				// A link that carries what this session sends drains the queue by itself (see kShedCapacity)
+				const double media_bps	   = std::max(_unshed_media_bytes_per_second * 8.0, rendition != nullptr ? static_cast<double>(rendition->GetBitrates()) : 0.0);
+				const bool link_narrower   = snap.link_capacity_bps <= 0.0 || media_bps <= 0.0 || snap.link_capacity_bps < media_bps * kShedCapacity;
+				if (shed_queue_ms > 0 && snap.queue_delay_ms > shed_queue_ms &&
+					(snap.queue_growth > kShedQueueGrowth || snap.recent_loss > kShedLoss) &&
+					link_narrower && can_switch_down == false)
+				{
+					_shedding			  = true;
+					_shed_in_media_window = true;
+					_shed_frames		  = 0;
+					_shed_episodes++;
+					logtd("RtcShed session=%u queue=%" PRId64 " ms growth=%.2f loss=%.1f%% capacity=%.2f/%.2f Mbps: video waits for the next keyframe",
+						  GetId(), snap.queue_delay_ms, snap.queue_growth, snap.recent_loss * 100.0, snap.link_capacity_bps / 1e6, media_bps / 1e6);
+				}
+			}
+		}
+
+		if (_shedding == false)
+		{
+			_last_sent_video_timestamp = packet->Timestamp();
+		}
+		else
+		{
+			_shed_frames++;
+		}
+	}
+
+	// The parity of the last frame sent still goes out; its media did
+	return _shedding && (is_fec == false || packet->Timestamp() != _last_sent_video_timestamp);
+}
+
+void RtcSession::RecordRtcpRttMs(int64_t rtt_ms)
+{
+	if (rtt_ms < 0)
+	{
+		return;
+	}
+
+	std::lock_guard<std::mutex> lock(_playout_delay_mutex);
+	const int64_t now_ms = SteadyNowMs();
+	while (_rtcp_rtt_samples.empty() == false && _rtcp_rtt_samples.back().second >= rtt_ms)
+	{
+		_rtcp_rtt_samples.pop_back();
+	}
+	_rtcp_rtt_samples.emplace_back(now_ms, rtt_ms);
+	while (_rtcp_rtt_samples.empty() == false && (now_ms - _rtcp_rtt_samples.front().first) > kAdaptivePlayoutRttWindowMs)
+	{
+		_rtcp_rtt_samples.pop_front();
+	}
+}
+
+int64_t RtcSession::GetAdaptiveRepairRttMsUnlocked(int64_t now_ms)
+{
+	// Prefer RTCP RR RTT (which subtracts receiver report delay DLSR) when fresh; fall back to
+	// TWCC base RTT otherwise. Both rolling minima expire after 30 s without fresh samples.
+	while (_rtcp_rtt_samples.empty() == false && (now_ms - _rtcp_rtt_samples.front().first) > kAdaptivePlayoutRttWindowMs)
+	{
+		_rtcp_rtt_samples.pop_front();
+	}
+	if (_rtcp_rtt_samples.empty() == false)
+	{
+		return _rtcp_rtt_samples.front().second;
+	}
+	if (_bandwidth_estimator != nullptr)
+	{
+		return _bandwidth_estimator->GetBaseRttMs();
+	}
+	return 0;
+}
+
+void RtcSession::UpdateAdaptivePlayoutDelay()
+{
+	std::lock_guard<std::mutex> lock(_playout_delay_mutex);
+	const int64_t now_ms = SteadyNowMs();
+	const int64_t sec	 = now_ms / 1000;
+	_last_nack_ms.store(now_ms, std::memory_order_relaxed);
+
+	// Bounded ring of distinct second buckets, updated once per eligible RTCP NACK packet.
+	bool merged = false;
+	if (_nack_second_ring_count > 0)
+	{
+		const size_t last_idx = (_nack_second_ring_head + kAdaptivePlayoutNackRingSize - 1) % kAdaptivePlayoutNackRingSize;
+		if (_nack_second_ring[last_idx].valid && _nack_second_ring[last_idx].second == sec)
+		{
+			_nack_second_ring[last_idx].last_ms = now_ms;
+			merged								= true;
+		}
+	}
+	if (merged == false)
+	{
+		_nack_second_ring[_nack_second_ring_head] = NackSecondBucket{true, sec, now_ms};
+		_nack_second_ring_head					  = (_nack_second_ring_head + 1) % kAdaptivePlayoutNackRingSize;
+		if (_nack_second_ring_count < kAdaptivePlayoutNackRingSize)
+		{
+			_nack_second_ring_count++;
+		}
+	}
+
+	// Sustained loss: NACKs in enough different seconds of the window. One outage or burst NACKs a
+	// lot at once, and needs no deeper buffer afterwards.
+	size_t seconds = 0;
+	for (size_t i = 0; i < _nack_second_ring_count; i++)
+	{
+		const auto &bucket = _nack_second_ring[i];
+		if (bucket.valid && (now_ms - bucket.last_ms) <= kAdaptivePlayoutWindowMs)
+		{
+			seconds++;
+		}
+	}
+
+	const bool raised = (_playout_min_ms.load(std::memory_order_relaxed) != _config_playout_min_ms);
+	if (raised == false && seconds < kAdaptivePlayoutMinNackSeconds)
+	{
+		return;
+	}
+
+	// A repair arrives about an RTT after the loss. Prefer RTCP RR RTT, falling back to TWCC base RTT,
+	// requiring a non-expired sample within the last 30 s before allowing an adaptive raise.
+	const int64_t repair_ms = GetAdaptiveRepairRttMsUnlocked(now_ms);
+	if (repair_ms <= kAdaptivePlayoutMinRepairMs)
+	{
+		return;	 // within what the receiver buffers anyway, or RTT expired/unknown
+	}
+	const int min_ms = std::clamp(static_cast<int>(repair_ms) + kAdaptivePlayoutMarginMs, _config_playout_min_ms, std::max(_config_playout_min_ms, kAdaptivePlayoutCapMs));
+	SetAdaptivePlayoutMinUnlocked(min_ms, seconds);
+}
+
+void RtcSession::SetAdaptivePlayoutMinUnlocked(int min_ms, size_t nack_seconds)
+{
+	// 10 ms granularity on the wire via shared normalization helper. Raised in one go (the viewer freezes
+	// until then); lowered only by the send thread's steps (nack_seconds == 0). Small raises are not worth
+	// a change in the receiver's target.
+	const int current_min_ms = _playout_min_ms.load(std::memory_order_relaxed);
+	const int current_max_ms = _playout_max_ms.load(std::memory_order_relaxed);
+
+	const int target_min_ms	 = std::max(_config_playout_min_ms, min_ms);
+	const int target_max_ms	 = (target_min_ms == _config_playout_min_ms)
+								   ? _config_playout_max_ms
+								   : std::max(_config_playout_max_ms, target_min_ms + kAdaptivePlayoutMaxHeadroomMs);
+	const auto norm			 = RtpHeaderExtensionPlayoutDelay::NormalizeMilliseconds(target_min_ms, target_max_ms);
+	const int normalized_min = std::max(_config_playout_min_ms, norm.min_ms);
+	const int normalized_max = (normalized_min == _config_playout_min_ms)
+								   ? _config_playout_max_ms
+								   : std::max(_config_playout_max_ms, norm.max_ms);
+
+	if (nack_seconds > 0 && normalized_min < current_min_ms + 20)
+	{
+		return;
+	}
+	if (normalized_min == current_min_ms && normalized_max == current_max_ms)
+	{
+		return;
+	}
+	if (nack_seconds > 0 || normalized_min == _config_playout_min_ms)
+	{
+		logtd("RtcPlayoutDelay session=%u %d:%d ms -> %d:%d ms (%zu NACK second(s) in %" PRId64 " ms)",
+			  GetId(), current_min_ms, current_max_ms, normalized_min, normalized_max, nack_seconds, kAdaptivePlayoutWindowMs);
+	}
+	_playout_max_ms.store(normalized_max, std::memory_order_relaxed);
+	_playout_min_ms.store(normalized_min, std::memory_order_relaxed);
+}
+
+void RtcSession::ApplyAdaptivePlayoutDelay(const std::shared_ptr<RtpPacket> &rtp_packet, bool allow_decay)
+{
+	if (IsAdaptivePlayoutDelayActive() == false)
+	{
+		return;
+	}
+	if (_playout_min_ms.load(std::memory_order_relaxed) == _config_playout_min_ms)
+	{
+		return;
+	}
+
+	int min_ms = 0;
+	int max_ms = 0;
+	{
+		std::lock_guard<std::mutex> lock(_playout_delay_mutex);
+		const int current_min_ms = _playout_min_ms.load(std::memory_order_relaxed);
+		if (allow_decay && current_min_ms != _config_playout_min_ms)
+		{
+			// The path stopped losing: back towards the configured delay, slowly enough for the receiver's
+			// audio sync to follow
+			const int64_t now_ms	   = SteadyNowMs();
+			const int64_t last_nack_ms = _last_nack_ms.load(std::memory_order_relaxed);
+			if (now_ms - last_nack_ms > kAdaptivePlayoutQuietMs &&
+				now_ms - _last_playout_step_ms >= kAdaptivePlayoutStepIntervalMs)
+			{
+				_last_playout_step_ms = now_ms;
+				SetAdaptivePlayoutMinUnlocked(current_min_ms - kAdaptivePlayoutStepMs, 0);
+			}
+		}
+		min_ms = _playout_min_ms.load(std::memory_order_relaxed);
+		max_ms = _playout_max_ms.load(std::memory_order_relaxed);
+	}
+	SetPlayoutDelay(rtp_packet, min_ms, max_ms);
+}
+
+bool RtcSession::SetPlayoutDelay(const std::shared_ptr<RtpPacket> &rtp_packet, int min_ms, int max_ms)
+{
+	auto extension_buffer = rtp_packet->Extension(RTP_HEADER_EXTENSION_PLAYOUT_DELAY_ID);
+	if (extension_buffer == nullptr)
+	{
+		return false;
+	}
+
+	auto payload_offset	 = rtp_packet->GetExtensionType() == RtpHeaderExtension::HeaderType::ONE_BYTE_HEADER ? 1 : 2;
+	const uint32_t value = RtpHeaderExtensionPlayoutDelay::EncodeMilliseconds(min_ms, max_ms);
+	ByteWriter<uint24_t>::WriteBigEndian(extension_buffer + payload_offset, value);
+
+	return true;
 }
 
 bool RtcSession::IsSupersededByKeyframe(uint64_t packet_index) const
@@ -1797,9 +2359,7 @@ bool RtcSession::IsSupersededByKeyframe(uint64_t packet_index) const
 		return false;
 	}
 
-	const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-							   std::chrono::steady_clock::now().time_since_epoch())
-							   .count();
+	const int64_t now_ms = SteadyNowMs();
 	return (now_ms - newest_kf_sent_ms >= kKeyframeSupersedesMs) && (packet_index < newest_kf_index);
 }
 
@@ -1812,7 +2372,7 @@ bool RtcSession::ConsumeRtxBudget(size_t bytes)
 		return true;
 	}
 
-	const auto now	   = std::chrono::steady_clock::now();
+	const auto now	   = SteadyNow();
 	const double rate  = kRtxRateFactor * media_rate;
 	const double burst = static_cast<double>(std::max(_rtx_burst_bytes.load(std::memory_order_relaxed), kMinRtxBurstBytes));
 
@@ -1823,7 +2383,8 @@ bool RtcSession::ConsumeRtxBudget(size_t bytes)
 	}
 	else
 	{
-		_rtx_tokens = std::min(burst, _rtx_tokens + rate * std::chrono::duration<double>(now - _rtx_refilled_at).count());
+		const double elapsed_s = std::max(0.0, std::chrono::duration<double>(now - _rtx_refilled_at).count());
+		_rtx_tokens			   = std::min(burst, _rtx_tokens + rate * elapsed_s);
 	}
 	_rtx_refilled_at = now;
 
@@ -1883,12 +2444,18 @@ void RtcSession::EnqueueRtx(PendingRtx &&pending)
 
 void RtcSession::SendQueuedRtx()
 {
+	std::shared_lock<std::shared_mutex> lock(_start_stop_lock);
+	SendQueuedRtxLocked();
+}
+
+void RtcSession::SendQueuedRtxLocked()
+{
 	while (true)
 	{
 		PendingRtx pending;
 		{
 			std::lock_guard<std::mutex> lock(_send_queue_mutex);
-			if (_rtx_queue.empty())
+			if (_send_queue_open == false || _rtx_queue.empty())
 			{
 				return;
 			}
@@ -1910,13 +2477,18 @@ void RtcSession::SendQueuedRtx()
 				}
 			}
 		}
-		SendRtx(pending);
+		SendRtxLocked(pending);
 	}
 }
 
 void RtcSession::SendRtx(const PendingRtx &pending)
 {
 	std::shared_lock<std::shared_mutex> lock(_start_stop_lock);
+	SendRtxLocked(pending);
+}
+
+void RtcSession::SendRtxLocked(const PendingRtx &pending)
+{
 	if (pub::Session::GetState() != SessionState::Started)
 	{
 		return;
@@ -1944,6 +2516,11 @@ void RtcSession::SendRtx(const PendingRtx &pending)
 		return;
 	}
 
+	if (PaceSend(rtx_packet->GetDataLength(), /*allow_rtx_preempt=*/false) != PaceResult::Proceed)
+	{
+		return;
+	}
+
 	rtx_packet->SetSequenceNumber(_rtx_sequence_number++);
 
 	// A fresh transport-wide number, as libwebrtc does. The copy carried the original's: a lost packet then
@@ -1955,6 +2532,13 @@ void RtcSession::SendRtx(const PendingRtx &pending)
 	}
 
 	SetAbsSendTime(rtx_packet, ov::Clock::NowMSec());
+
+	// Stamp the session's active adaptive playout-delay hint onto RTX packets before WHEP extension-id
+	// rewrite so retransmissions never overwrite the receiver's raised playout delay with the static hint.
+	if (IsAdaptivePlayoutDelayActive())
+	{
+		ApplyAdaptivePlayoutDelay(rtx_packet, /*allow_decay=*/false);
+	}
 
 	// WHEP: rewrite RTX payload type and header extension ids into the player's numbering
 	if (_rtp_rewrite_rule != nullptr)
@@ -1969,7 +2553,7 @@ void RtcSession::SendRtx(const PendingRtx &pending)
 	{
 		if (_bandwidth_estimator != nullptr)
 		{
-			_bandwidth_estimator->OnRtpSent(_wide_sequence_number, rtx_packet);
+			_bandwidth_estimator->OnRtpSent(_wide_sequence_number, rtx_packet, true);
 		}
 		_wide_sequence_number++;
 	}

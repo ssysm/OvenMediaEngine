@@ -159,9 +159,12 @@ bool RtcStream::Start()
 	_rtx_enabled	= webrtc_config.IsRtxEnabled();
 	_ulpfec_enabled = webrtc_config.IsUlpfecEnalbed();
 
-	auto playoutDelay  = webrtc_config.GetPlayoutDelay(&_playout_delay_enabled);
-	_playout_delay_min = playoutDelay.GetMin();
-	_playout_delay_max = playoutDelay.GetMax();
+	auto playoutDelay				= webrtc_config.GetPlayoutDelay(&_playout_delay_enabled);
+	_playout_delay_min				= playoutDelay.GetMin();
+	_playout_delay_max				= playoutDelay.GetMax();
+	_adaptive_playout_delay_enabled = _playout_delay_enabled && playoutDelay.IsAdaptive();
+	_send_pacing_enabled			= webrtc_config.IsSendPacingEnabled();
+	_video_shedding_enabled			= webrtc_config.IsVideoSheddingEnabled();
 
 	// JitterBuffer = AdaptiveDelay hold. Packetize is offloaded onto per-rung
 	// PaceGroup DelayQueue + packetize worker threads whenever workers or
@@ -454,14 +457,17 @@ bool RtcStream::Start()
 		}
 	}
 
-	logti("WebRTC Stream has been created : %s/%u\nRtx(%s) Ulpfec(%s) PlayoutDelay(%s min:%d max:%d) JitterBuffer(%s %d:%d ms) AsyncPacketize(%s)",
+	logti("WebRTC Stream has been created : %s/%u\nRtx(%s) Ulpfec(%s) PlayoutDelay(%s min:%d max:%d adaptive:%s) JitterBuffer(%s %d:%d ms) SendPacing(%s) VideoShedding(%s) AsyncPacketize(%s)",
 		  GetName().CStr(), GetId(),
 		  ov::Converter::ToString(_rtx_enabled).CStr(),
 		  ov::Converter::ToString(_ulpfec_enabled).CStr(),
 		  ov::Converter::ToString(_playout_delay_enabled).CStr(),
 		  _playout_delay_min, _playout_delay_max,
+		  ov::Converter::ToString(_adaptive_playout_delay_enabled).CStr(),
 		  ov::Converter::ToString(_jitter_buffer_enabled).CStr(),
 		  _jitter_buffer_min_ms, _jitter_buffer_max_ms,
+		  ov::Converter::ToString(_send_pacing_enabled).CStr(),
+		  ov::Converter::ToString(_video_shedding_enabled).CStr(),
 		  ov::Converter::ToString(_pacer_enabled).CStr());
 
 	return Stream::Start();

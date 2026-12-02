@@ -22,18 +22,45 @@ namespace cfg
 				struct PlayoutDelay : public Item
 				{
 				protected:
-					int _min = 0;
-					int _max = 0;
+					int _min	   = 0;
+					int _max	   = 0;
+					bool _adaptive = false;
 
 				public:
+					static constexpr int kMinDelayMs = 0;
+					static constexpr int kMaxDelayMs = 40950;
+
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetMin, _min)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetMax, _max)
+					CFG_DECLARE_CONST_REF_GETTER_OF(IsAdaptive, _adaptive)
+
+					std::shared_ptr<ConfigError> Validate() const
+					{
+						if (_min < kMinDelayMs || _max < _min || _max > kMaxDelayMs)
+						{
+							return CreateConfigErrorPtr("PlayoutDelay must have 0 <= Min <= Max <= 40950 (got: %d:%d)", _min, _max);
+						}
+						return nullptr;
+					}
 
 				protected:
 					void MakeList() override
 					{
-						Register("Min", &_min);
-						Register("Max", &_max);
+						Register("Min", &_min, nullptr, [this]() -> std::shared_ptr<ConfigError> {
+							if (_min < kMinDelayMs || _min > kMaxDelayMs)
+							{
+								return CreateConfigErrorPtr("PlayoutDelay Min must be between 0 and 40950 (got: %d)", _min);
+							}
+							return nullptr;
+						});
+						Register("Max", &_max, nullptr, [this]() -> std::shared_ptr<ConfigError> {
+							if (_max < kMinDelayMs || _max > kMaxDelayMs)
+							{
+								return CreateConfigErrorPtr("PlayoutDelay Max must be between 0 and 40950 (got: %d)", _max);
+							}
+							return nullptr;
+						});
+						Register<Optional>("Adaptive", &_adaptive);
 					}
 				};
 
@@ -90,6 +117,8 @@ namespace cfg
 					CFG_DECLARE_CONST_REF_GETTER_OF(IsUlpfecEnalbed, _ulpfec)
 					CFG_DECLARE_CONST_REF_GETTER_OF(IsJitterBufferEnabled, _jitter_buffer)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetJitterBufferDelay, _jitter_buffer_delay)
+					CFG_DECLARE_CONST_REF_GETTER_OF(IsSendPacingEnabled, _send_pacing)
+					CFG_DECLARE_CONST_REF_GETTER_OF(IsVideoSheddingEnabled, _video_shedding)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetPlayoutDelay, _playout_delay)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetBandwidthEstimationType, _bandwidth_estimation_type)
 					CFG_DECLARE_CONST_REF_GETTER_OF(ShouldCreateDefaultPlaylist, _create_default_playlist)
@@ -102,9 +131,11 @@ namespace cfg
 						Register<Optional>("Timeout", &_timeout);
 						Register<Optional>("Rtx", &_rtx);
 						Register<Optional>("Ulpfec", &_ulpfec);
-						Register<Optional>("PlayoutDelay", &_playout_delay);
+						Register<Optional>("PlayoutDelay", &_playout_delay, nullptr, [this]() { return _playout_delay.Validate(); });
 						Register<Optional>("JitterBuffer", &_jitter_buffer);
 						Register<Optional>("JitterBufferDelay", &_jitter_buffer_delay, nullptr, [this]() { return _jitter_buffer_delay.Validate(); });
+						Register<Optional>("SendPacing", &_send_pacing);
+						Register<Optional>("VideoShedding", &_video_shedding);
 						Register<Optional>("CreateDefaultPlaylist", &_create_default_playlist);
 						// CORS for WHEP requests (ssysm fork); "*" if not set
 						Register<Optional>("CrossDomains", &_cross_domains);
@@ -138,6 +169,8 @@ namespace cfg
 					PlayoutDelay _playout_delay;
 					bool _jitter_buffer			  = false;
 					JitterBufferDelay _jitter_buffer_delay;
+					bool _send_pacing			  = false;
+					bool _video_shedding		  = false;
 					bool _create_default_playlist = true;
 				};
 			}  // namespace pub

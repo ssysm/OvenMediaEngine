@@ -84,6 +84,27 @@ public:
 	bool OnRtpPacketized(std::shared_ptr<RtpPacket> packet) override;
 	bool NeedsRawRtpFanout(uint32_t track_id) const override;
 
+	bool IsAdaptivePlayoutDelayEnabled() const
+	{
+		return _adaptive_playout_delay_enabled;
+	}
+	int GetPlayoutDelayMin() const
+	{
+		return _playout_delay_min;
+	}
+	int GetPlayoutDelayMax() const
+	{
+		return _playout_delay_max;
+	}
+	bool IsSendPacingEnabled() const
+	{
+		return _send_pacing_enabled;
+	}
+	bool IsVideoSheddingEnabled() const
+	{
+		return _video_shedding_enabled;
+	}
+
 private:
 	void RebuildDemandedTracksUnlocked();
 	void LogDemandedTracksUnlocked() const;
@@ -156,6 +177,9 @@ private:
 	bool _playout_delay_enabled = false;
 	int _playout_delay_min		= 0;
 	int _playout_delay_max		= 0;
+	bool _adaptive_playout_delay_enabled = false;
+	bool _send_pacing_enabled			 = false;
+	bool _video_shedding_enabled		 = false;
 
 	// Enabled when pace groups are created (always in production when workers > 0
 	// or JitterBuffer is enabled): packetize runs on per-rung PaceGroup threads.
