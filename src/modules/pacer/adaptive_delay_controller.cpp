@@ -54,6 +54,7 @@ void AdaptiveDelayController::RecordSample(uint32_t track_id, int64_t lateness_m
 	bool warn_exceed_max	 = false;
 	int64_t warn_late_value	 = 0;
 	int warn_late_max		 = 0;
+	uint32_t warn_late_track = 0;
 
 	bool warn_max_reached	 = false;
 	int warn_max_value		 = 0;
@@ -78,6 +79,7 @@ void AdaptiveDelayController::RecordSample(uint32_t track_id, int64_t lateness_m
 				warn_exceed_max		= true;
 				warn_late_value		= lateness_ms;
 				warn_late_max		= _max_delay_ms;
+				warn_late_track		= track_id;
 			}
 		}
 
@@ -117,10 +119,11 @@ void AdaptiveDelayController::RecordSample(uint32_t track_id, int64_t lateness_m
 
 	if (warn_exceed_max)
 	{
-		logtw("[%s] Lateness %lldms exceeds configured Pacer Max %dms — Pacer cannot smooth this frame; receiver likely drops it. Consider raising Max or investigating source jitter.",
+		logtw("[%s] Lateness %lldms exceeds configured Pacer Max %dms on track %u — Pacer cannot smooth this frame; receiver likely drops it. Consider raising Max or investigating source jitter.",
 			  _stream_id.CStr(),
 			  static_cast<long long>(warn_late_value),
-			  warn_late_max);
+			  warn_late_max,
+			  warn_late_track);
 	}
 	if (warn_max_reached)
 	{
@@ -130,7 +133,7 @@ void AdaptiveDelayController::RecordSample(uint32_t track_id, int64_t lateness_m
 	}
 }
 
-int AdaptiveDelayController::GetCurrentDelayMs()
+int AdaptiveDelayController::GetCurrentDelayMs() const
 {
 	ov::LockGuard<ov::Mutex> lock(_mu);
 	return _current_delay_ms;
@@ -183,6 +186,7 @@ void AdaptiveDelayController::Recompute()
 	int desired_ms = static_cast<int>(std::max<int64_t>(worst_pvalue, 0)) + kMarginMs;
 	desired_ms	   = std::clamp(desired_ms, _min_delay_ms, _max_delay_ms);
 
+	const int prev_ms = _current_delay_ms;
 	if (desired_ms >= _current_delay_ms)
 	{
 		_current_delay_ms = desired_ms;
@@ -192,6 +196,15 @@ void AdaptiveDelayController::Recompute()
 		double smoothed	  = kRelaxAlpha * static_cast<double>(desired_ms) +
 							(1.0 - kRelaxAlpha) * static_cast<double>(_current_delay_ms);
 		_current_delay_ms = std::clamp(static_cast<int>(smoothed), _min_delay_ms, _max_delay_ms);
+	}
+
+	// Surface delay moves: sudden increases are the packetsLost=0 freeze signature.
+	const int delta = _current_delay_ms - prev_ms;
+	if (delta >= 10 || delta <= -20)
+	{
+		logtw("[%s] AdaptiveDelay %d→%dms (desired=%d p99=%lld samples=%zu)",
+			  _stream_id.CStr(), prev_ms, _current_delay_ms, desired_ms,
+			  static_cast<long long>(worst_pvalue), _samples.size());
 	}
 }
 

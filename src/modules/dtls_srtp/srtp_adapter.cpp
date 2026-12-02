@@ -22,6 +22,7 @@ SrtpAdapter::SrtpAdapter()
 
 SrtpAdapter::~SrtpAdapter()
 {
+	Release();
 }
 
 bool SrtpAdapter::Release()

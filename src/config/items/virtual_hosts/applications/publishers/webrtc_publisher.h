@@ -37,6 +37,47 @@ namespace cfg
 					}
 				};
 
+				// The hold range of <JitterBuffer> (ms): it holds each frame at least Min after it arrived and
+				// adapts up to Max to the source's jitter
+				struct JitterBufferDelay : public Item
+				{
+				protected:
+					int _min = 20;
+					int _max = 500;
+
+				public:
+					CFG_DECLARE_CONST_REF_GETTER_OF(GetMin, _min)
+					CFG_DECLARE_CONST_REF_GETTER_OF(GetMax, _max)
+
+					std::shared_ptr<ConfigError> Validate() const
+					{
+						if (_min < 0 || _max < _min || _max > 5000)
+						{
+							return CreateConfigErrorPtr("JitterBufferDelay must have 0 <= Min <= Max <= 5000 (got: %d:%d)", _min, _max);
+						}
+						return nullptr;
+					}
+
+				protected:
+					void MakeList() override
+					{
+						Register<Optional>("Min", &_min, nullptr, [this]() -> std::shared_ptr<ConfigError> {
+							if (_min < 0 || _min > 5000)
+							{
+								return CreateConfigErrorPtr("JitterBufferDelay Min must be between 0 and 5000 (got: %d)", _min);
+							}
+							return nullptr;
+						});
+						Register<Optional>("Max", &_max, nullptr, [this]() -> std::shared_ptr<ConfigError> {
+							if (_max < 0 || _max > 5000)
+							{
+								return CreateConfigErrorPtr("JitterBufferDelay Max must be between 0 and 5000 (got: %d)", _max);
+							}
+							return nullptr;
+						});
+					}
+				};
+
 				struct WebrtcPublisher : public Publisher, public cmn::CrossDomainSupport
 				{
 					PublisherType GetType() const override
@@ -48,6 +89,7 @@ namespace cfg
 					CFG_DECLARE_CONST_REF_GETTER_OF(IsRtxEnabled, _rtx)
 					CFG_DECLARE_CONST_REF_GETTER_OF(IsUlpfecEnalbed, _ulpfec)
 					CFG_DECLARE_CONST_REF_GETTER_OF(IsJitterBufferEnabled, _jitter_buffer)
+					CFG_DECLARE_CONST_REF_GETTER_OF(GetJitterBufferDelay, _jitter_buffer_delay)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetPlayoutDelay, _playout_delay)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetBandwidthEstimationType, _bandwidth_estimation_type)
 					CFG_DECLARE_CONST_REF_GETTER_OF(ShouldCreateDefaultPlaylist, _create_default_playlist)
@@ -62,6 +104,7 @@ namespace cfg
 						Register<Optional>("Ulpfec", &_ulpfec);
 						Register<Optional>("PlayoutDelay", &_playout_delay);
 						Register<Optional>("JitterBuffer", &_jitter_buffer);
+						Register<Optional>("JitterBufferDelay", &_jitter_buffer_delay, nullptr, [this]() { return _jitter_buffer_delay.Validate(); });
 						Register<Optional>("CreateDefaultPlaylist", &_create_default_playlist);
 						// CORS for WHEP requests (ssysm fork); "*" if not set
 						Register<Optional>("CrossDomains", &_cross_domains);
@@ -94,6 +137,7 @@ namespace cfg
 					RtcBWEType _bandwidth_estimation_type = RtcBWEType::All;
 					PlayoutDelay _playout_delay;
 					bool _jitter_buffer			  = false;
+					JitterBufferDelay _jitter_buffer_delay;
 					bool _create_default_playlist = true;
 				};
 			}  // namespace pub

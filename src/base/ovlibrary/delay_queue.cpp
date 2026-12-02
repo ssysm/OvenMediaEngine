@@ -110,6 +110,8 @@ namespace ov
 			_thread.join();
 		}
 
+		Clear();
+
 		return true;
 	}
 

@@ -1580,11 +1580,19 @@ namespace ov
 
 	ssize_t Socket::HandleSendError(const size_t total_sent)
 	{
-		const auto error = Error::CreateErrorFromErrno();
+		return HandleSendError(total_sent, errno);
+	}
+
+	ssize_t Socket::HandleSendError(const size_t total_sent, int error_code)
+	{
+		const auto error = Error::CreateError("errno", error_code, "%s", ::strerror(error_code));
 
 		switch (error->GetCode())
 		{
 			case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+			case EWOULDBLOCK:
+#endif
 				// Socket buffer is full - retry later
 				STATS_COUNTER_INCREASE_RETRY();
 				return total_sent;
@@ -1861,20 +1869,21 @@ namespace ov
 		const SocketAddress &local_address, const SocketAddress &remote_address,
 		const void *data, const size_t length,
 		size_t *total_sent_bytes,
+		int *out_errno,
+		const int retry_budget_ms,
 		const std::atomic<bool> &force_stop)
 	{
 		OV_ASSERT2(total_sent_bytes != nullptr);
-		*total_sent_bytes	   = 0L;
-
-		auto data_to_send	   = static_cast<const uint8_t *>(data);
-		size_t remaining_bytes = length;
+		OV_ASSERT2(out_errno != nullptr);
+		*total_sent_bytes = 0L;
+		*out_errno		  = 0;
 
 		char control[CMSG_SPACE(sizeof(Tpktinfo))]{};
 
 		iovec iov{};
 		// This is intentional conversion
-		iov.iov_base = const_cast<uint8_t *>(data_to_send);
-		iov.iov_len	 = remaining_bytes;
+		iov.iov_base = const_cast<void *>(data);
+		iov.iov_len	 = length;
 
 		Tpktinfo pktinfo{};
 		SetAddr(&pktinfo, local_address);
@@ -1894,29 +1903,107 @@ namespace ov
 		msg.msg_control	   = control;
 		msg.msg_controllen = sizeof(control);
 
-		while ((remaining_bytes > 0L) && (force_stop == false))
+		const auto retry_deadline = (retry_budget_ms > 0)
+										? (std::chrono::steady_clock::now() + std::chrono::milliseconds(retry_budget_ms))
+										: std::chrono::steady_clock::time_point{};
+
+		while (force_stop.load(std::memory_order_acquire) == false)
 		{
 			const auto sent = ::sendmsg(socket_handle, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
 
 			if (sent < 0L)
 			{
+				const int err = errno;
+				if (err == EINTR)
+				{
+					continue;
+				}
+				if (((err == EAGAIN) || (err == EWOULDBLOCK)) && (retry_budget_ms > 0))
+				{
+					while (force_stop.load(std::memory_order_acquire) == false)
+					{
+						const auto now = std::chrono::steady_clock::now();
+						if (now >= retry_deadline)
+						{
+							*out_errno = EAGAIN;
+							return false;
+						}
+						const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(retry_deadline - now).count();
+						pollfd pfd{};
+						pfd.fd	   = socket_handle;
+						pfd.events = POLLOUT;
+						const int poll_rc = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, left_ms)));
+						if (poll_rc < 0)
+						{
+							const int poll_err = errno;
+							if (poll_err == EINTR)
+							{
+								continue;
+							}
+							*out_errno = poll_err;
+							return false;
+						}
+						if (poll_rc == 0)
+						{
+							*out_errno = EAGAIN;
+							return false;
+						}
+						if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+						{
+							if ((pfd.revents & POLLNVAL) != 0)
+							{
+								*out_errno = EBADF;
+							}
+							else
+							{
+								int so_err = 0;
+								socklen_t so_err_len = sizeof(so_err);
+								if (::getsockopt(socket_handle, SOL_SOCKET, SO_ERROR, &so_err, &so_err_len) == 0 && so_err != 0)
+								{
+									*out_errno = so_err;
+								}
+								else
+								{
+									*out_errno = EIO;
+								}
+							}
+							return false;
+						}
+						if ((pfd.revents & POLLOUT) != 0)
+						{
+							break;
+						}
+					}
+					continue;
+				}
+				*out_errno = err;
 				return false;
 			}
 
-			OV_ASSERT2(static_cast<ssize_t>(remaining_bytes) >= sent);
+			// UDP datagrams are atomic: treat a short write as a failed datagram
+			// rather than splitting one datagram across multiple sendmsg() calls.
+			if (static_cast<size_t>(sent) != length)
+			{
+				*out_errno = EMSGSIZE;
+				return false;
+			}
 
 			STATS_COUNTER_INCREASE_PPS();
-
-			data_to_send += sent;
-			remaining_bytes -= sent;
-			*total_sent_bytes += sent;
+			*total_sent_bytes = static_cast<size_t>(sent);
+			return true;
 		}
 
-		return true;
+		*out_errno = ECANCELED;
+		return false;
 	}
 
-	ssize_t Socket::SendFromToInternal(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data)
+	ssize_t Socket::SendFromToInternal(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data, int retry_budget_ms, bool *out_sent)
 	{
+		if (out_sent != nullptr)
+		{
+			*out_sent = false;
+		}
+
 		if (GetType() != SocketType::Udp)
 		{
 			// Does not support SendFromTo() for TCP/SRT
@@ -1935,6 +2022,7 @@ namespace ov
 			  remote_address.ToString().CStr(), local_address.ToString().CStr());
 
 		size_t total_sent_bytes = 0;
+		int last_errno			= 0;
 		bool sent				= false;
 
 		IoGuard io_guard(*this);
@@ -1957,6 +2045,8 @@ namespace ov
 					address_pair.GetLocalAddress(), address_pair.GetRemoteAddress(),
 					data->GetData(), data_length,
 					&total_sent_bytes,
+					&last_errno,
+					retry_budget_ms,
 					_force_stop);
 				break;
 
@@ -1967,8 +2057,15 @@ namespace ov
 					address_pair.GetLocalAddress(), address_pair.GetRemoteAddress(),
 					data->GetData(), data_length,
 					&total_sent_bytes,
+					&last_errno,
+					retry_budget_ms,
 					_force_stop);
 				break;
+		}
+
+		if (out_sent != nullptr)
+		{
+			*out_sent = sent;
 		}
 
 		if (sent)
@@ -1983,7 +2080,7 @@ namespace ov
 
 		if (sent == false)
 		{
-			return HandleSendError(total_sent_bytes);
+			return HandleSendError(total_sent_bytes, last_errno);
 		}
 
 		return total_sent_bytes;
@@ -2004,8 +2101,11 @@ namespace ov
 
 		switch (_blocking_mode)
 		{
-			case BlockingMode::Blocking:
-				return (SendFromToInternal(address_pair, data) == static_cast<ssize_t>(data->GetLength()));
+			case BlockingMode::Blocking: {
+				bool sent = false;
+				const ssize_t sent_bytes = SendFromToInternal(address_pair, data, 0, &sent);
+				return sent && (sent_bytes == static_cast<ssize_t>(data->GetLength()));
+			}
 
 			case BlockingMode::NonBlocking:
 				if (IsSendable())
@@ -2019,6 +2119,29 @@ namespace ov
 		}
 
 		return false;
+	}
+
+	bool Socket::SendFromToDirect(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data, int retry_budget_ms)
+	{
+		if (IsSendable() == false)
+		{
+			return false;
+		}
+
+		if (data == nullptr)
+		{
+			OV_ASSERT2(data != nullptr);
+			return false;
+		}
+
+		if (GetType() != SocketType::Udp)
+		{
+			return SendFromTo(address_pair, data);
+		}
+
+		bool sent = false;
+		const ssize_t sent_bytes = SendFromToInternal(address_pair, data, retry_budget_ms, &sent);
+		return sent && (sent_bytes == static_cast<ssize_t>(data->GetLength()));
 	}
 
 	bool Socket::SendFromTo(const SocketAddressPair &address_pair, const void *data, size_t length)

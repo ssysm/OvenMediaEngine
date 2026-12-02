@@ -8,6 +8,9 @@
 //==============================================================================
 #include "rtc_session.h"
 
+#include <chrono>
+#include <cinttypes>
+#include <thread>
 #include <utility>
 
 #include "base/info/stream.h"
@@ -21,6 +24,17 @@
 #include "rtc_stream.h"
 #include "webrtc_publisher.h"
 
+namespace
+{
+	thread_local bool s_is_rtc_send_thread = false;
+
+	struct ScopedRtcSendThreadFlag
+	{
+		ScopedRtcSendThreadFlag() { s_is_rtc_send_thread = true; }
+		~ScopedRtcSendThreadFlag() { s_is_rtc_send_thread = false; }
+	};
+}  // namespace
+
 std::shared_ptr<RtcSession> RtcSession::Create(const std::shared_ptr<WebRtcPublisher> &publisher,
 											   const std::shared_ptr<pub::Application> &application,
 											   const std::shared_ptr<pub::Stream> &stream,
@@ -29,11 +43,13 @@ std::shared_ptr<RtcSession> RtcSession::Create(const std::shared_ptr<WebRtcPubli
 											   const std::shared_ptr<const SessionDescription> &peer_sdp,
 											   const std::shared_ptr<IcePort> &ice_port,
 											   session_id_t ice_session_id,
-											   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session)
+											   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+											   const ov::String &initial_rendition,
+											   const std::shared_ptr<const RtcRtpRewriteRule> &rtp_rewrite_rule)
 {
 	// Session Id of the offer sdp is unique value
 	auto session_info = info::Session(*std::static_pointer_cast<info::Stream>(stream), offer_sdp->GetSessionId());
-	auto session	  = std::make_shared<RtcSession>(session_info, publisher, application, stream, file_name, offer_sdp, peer_sdp, ice_port, ice_session_id, ws_session);
+	auto session	  = std::make_shared<RtcSession>(session_info, publisher, application, stream, file_name, offer_sdp, peer_sdp, ice_port, ice_session_id, ws_session, initial_rendition, rtp_rewrite_rule);
 	if (!session->Start())
 	{
 		return nullptr;
@@ -50,16 +66,20 @@ RtcSession::RtcSession(const info::Session &session_info,
 					   const std::shared_ptr<const SessionDescription> &peer_sdp,
 					   const std::shared_ptr<IcePort> &ice_port,
 					   session_id_t ice_session_id,
-					   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session)
+					   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+					   const ov::String &initial_rendition,
+					   const std::shared_ptr<const RtcRtpRewriteRule> &rtp_rewrite_rule)
 	: Session(session_info, application, stream), Node(NodeType::Edge)
 {
-	_publisher		= publisher;
-	_offer_sdp		= offer_sdp;
-	_peer_sdp		= peer_sdp;
-	_ice_port		= ice_port;
-	_ice_session_id = ice_session_id;
-	_ws_session		= ws_session;
-	_file_name		= file_name;
+	_publisher		   = publisher;
+	_offer_sdp		   = offer_sdp;
+	_peer_sdp		   = peer_sdp;
+	_ice_port		   = ice_port;
+	_ice_session_id	   = ice_session_id;
+	_ws_session		   = ws_session;
+	_file_name		   = file_name;
+	_initial_rendition = initial_rendition;
+	_rtp_rewrite_rule  = rtp_rewrite_rule;
 }
 
 RtcSession::~RtcSession()
@@ -251,14 +271,38 @@ bool RtcSession::Start()
 		return false;
 	}
 
-	_auto_abr = _playlist->IsWebRtcAutoAbr();
-	_current_rendition = _playlist->GetFirstRendition();
+	_auto_abr.store(_playlist->IsWebRtcAutoAbr(), std::memory_order_release);
+	{
+		std::unique_lock<std::shared_mutex> demand_lock(_change_rendition_lock);
+		_demand_closed	   = false;
+		_current_rendition = _playlist->GetFirstRendition();
+		// Optional initial rendition (signalling/WHEP URL ?rendition=Name). Without
+		// this, every auto-playlist session starts on GetFirstRendition() — often
+		// Bypass — until a later change_rendition+keyframe.
+		if (_initial_rendition.IsEmpty() == false)
+		{
+			auto requested = _playlist->GetRendition(_initial_rendition);
+			if (requested != nullptr)
+			{
+				_current_rendition = requested;
+				// Explicit rung selection disables auto ABR for this session.
+				_auto_abr.store(false, std::memory_order_release);
+			}
+			else
+			{
+				logtw("Initial rendition %s not in playlist %s — using first rendition",
+					  _initial_rendition.CStr(), _file_name.CStr());
+			}
+		}
+		PublishTrackDemandUnlocked();
+	}
 
-	auto current_video_track = _current_rendition->GetVideoTrack();
-	auto current_audio_track = _current_rendition->GetAudioTrack();
+	auto current_rendition	 = GetCurrentRendition();
+	auto current_video_track = current_rendition->GetVideoTrack();
+	auto current_audio_track = current_rendition->GetAudioTrack();
 
 	SendPlaylistInfo(_playlist);
-	SendRenditionChanged(_current_rendition);
+	SendRenditionChanged(current_rendition);
 
 	logtt("Video PT(%d) Audio PT(%d) Video TrackID(%u) Audio TrackID(%u) Audio slots(%zu)", _video_payload_type, _audio_payload_type,
 		  current_video_track ? current_video_track->GetId() : -1,
@@ -283,13 +327,190 @@ bool RtcSession::Start()
 	RegisterNextNode(nullptr);
 	ov::Node::Start();
 
-	return Session::Start();
+	if (Session::Start() == false)
+	{
+		std::unique_lock<std::shared_mutex> demand_lock(_change_rendition_lock);
+		_demand_closed = true;
+		auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream());
+		if (rtc_stream != nullptr)
+		{
+			rtc_stream->ClearSessionDemandedTracks(GetId());
+		}
+		return false;
+	}
+
+	StartSendThread();
+	return true;
+}
+
+size_t RtcSession::GetSendQueueSize() const
+{
+	std::lock_guard<std::mutex> lock(_send_queue_mutex);
+	return _send_queue.size();
+}
+
+void RtcSession::StartSendThread()
+{
+	std::lock_guard<std::mutex> thread_lock(_send_thread_mutex);
+	{
+		std::lock_guard<std::mutex> queue_lock(_send_queue_mutex);
+		if (_send_queue_open || _send_thread.joinable())
+		{
+			return;
+		}
+		_send_queue.clear();
+		_send_queue_open = true;
+	}
+
+	_send_thread = std::thread(&RtcSession::SendThreadProc, this);
+}
+
+void RtcSession::StopSendThread()
+{
+	// Serialize concurrent StopSendThread() callers so every caller waits
+	// for the same send-thread join to complete before returning.
+	std::lock_guard<std::mutex> thread_lock(_send_thread_mutex);
+	{
+		std::lock_guard<std::mutex> queue_lock(_send_queue_mutex);
+		_send_queue_open = false;
+		_send_queue.clear();
+	}
+	_send_queue_cv.notify_all();
+
+	if (_send_thread.joinable())
+	{
+		if (_send_thread.get_id() != std::this_thread::get_id())
+		{
+			_send_thread.join();
+		}
+		else
+		{
+			_send_thread.detach();
+		}
+	}
+}
+
+void RtcSession::FinishKeyframeDrain(const char *reason)
+{
+	if (_kf_drain_active == false)
+	{
+		return;
+	}
+
+	const auto drain_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+							  std::chrono::steady_clock::now() - _kf_drain_start)
+							  .count();
+	const double copy_ms = static_cast<double>(_kf_drain_copy_ns) / 1.0e6;
+	const double send_ms = static_cast<double>(_kf_drain_send_ns) / 1.0e6;
+	const size_t queue_now = GetSendQueueSize();
+
+	// Every drain at debug level. A large keyframe alone is normal (a 1080p/4K one is 150-300 packets);
+	// warn only when the send itself stalled: a packet waited long enough to show as a freeze, or the
+	// queue is still deep after the keyframe. At most once per 10 s per session.
+	const bool stalled = drain_ms >= 100 || _kf_drain_max_age_ms >= 100 || queue_now >= 64;
+	if (stalled)
+	{
+		_kf_drain_stalls++;
+	}
+	const auto now	= std::chrono::steady_clock::now();
+	const bool warn = stalled && (now - _kf_drain_warned_at >= std::chrono::seconds(10));
+	if (warn || ov_log_get_enabled(OV_LOG_TAG, OVLogLevelDebug))
+	{
+		const auto line = ov::String::FormatString(
+			"RtcKfDrain session=%u reason=%s pkts=%u fec=%u bytes=%" PRIu64
+			" drain_ms=%lld q0=%zu max_age_ms=%lld copy_ms=%.1f send_ms=%.1f queue_now=%zu stalls=%u",
+			GetId(), reason, _kf_drain_packets, _kf_drain_fec_packets, _kf_drain_bytes,
+			static_cast<long long>(drain_ms), _kf_drain_q_start,
+			static_cast<long long>(_kf_drain_max_age_ms), copy_ms, send_ms, queue_now, _kf_drain_stalls);
+		if (warn)
+		{
+			logtw("%s", line.CStr());
+		}
+		else
+		{
+			logtd("%s", line.CStr());
+		}
+	}
+	if (warn)
+	{
+		_kf_drain_warned_at = now;
+		_kf_drain_stalls	= 0;
+	}
+
+	_kf_drain_active	  = false;
+	_kf_drain_seen_marker = false;
+}
+
+void RtcSession::SendThreadProc()
+{
+	ov::logger::ThreadHelper thread_helper;
+	ScopedRtcSendThreadFlag send_thread_flag;
+
+	// Drain as fast as the kernel accepts. App-level bitrate caps were tried and
+	// caused silent freezes (RTP seq is assigned here, so queue delay != packetsLost).
+	// Kernel SO_SNDBUF + sendmsg EAGAIN retry absorb keyframe microbursts.
+	auto last_log = std::chrono::steady_clock::now();
+
+	while (true)
+	{
+		std::shared_ptr<RtpPacket> packet;
+		{
+			std::unique_lock<std::mutex> lock(_send_queue_mutex);
+			_send_queue_cv.wait(lock, [this]() {
+				return (_send_queue_open == false) || (_send_queue.empty() == false);
+			});
+
+			if (_send_queue_open == false)
+			{
+				lock.unlock();
+				if (_kf_drain_active)
+				{
+					FinishKeyframeDrain("queue_stop");
+				}
+				break;
+			}
+
+			packet = std::move(_send_queue.front());
+			_send_queue.pop_front();
+		}
+
+		ProcessOutgoingRtp(packet);
+		_send_processed.fetch_add(1, std::memory_order_relaxed);
+
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last_log > std::chrono::seconds(5))
+		{
+			last_log = now;
+			const uint64_t drops = _send_queue_drops.load(std::memory_order_relaxed);
+			const uint64_t enq	 = _send_enqueued.load(std::memory_order_relaxed);
+			const uint64_t proc	 = _send_processed.load(std::memory_order_relaxed);
+			const size_t q_size	 = GetSendQueueSize();
+			if (drops > 0 || q_size > 256)
+			{
+				logtw("RtcSend session=%u queue=%zu drops=%" PRIu64 " enq=%" PRIu64 " proc=%" PRIu64,
+					  GetId(), q_size, drops, enq, proc);
+			}
+		}
+	}
 }
 
 bool RtcSession::Stop()
 {
+	// Drain/join send thread before taking _start_stop_lock (send path uses a shared lock).
+	StopSendThread();
+
 	// start and stop must be called independently.
 	std::lock_guard<std::shared_mutex> lock(_start_stop_lock);
+
+	{
+		std::unique_lock<std::shared_mutex> demand_lock(_change_rendition_lock);
+		_demand_closed = true;
+		auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream());
+		if (rtc_stream != nullptr)
+		{
+			rtc_stream->ClearSessionDemandedTracks(GetId());
+		}
+	}
 
 	logtt("Stop session. Peer sdp session id : %u", GetOfferSDP()->GetSessionId());
 
@@ -349,6 +570,11 @@ const std::shared_ptr<http::svr::ws::WebSocketSession> &RtcSession::GetWSClient(
 
 bool RtcSession::RequestChangeRendition(const ov::String &rendition_name)
 {
+	if (_playlist == nullptr)
+	{
+		return false;
+	}
+
 	auto rendition = _playlist->GetRendition(rendition_name);
 	if (rendition == nullptr)
 	{
@@ -356,21 +582,63 @@ bool RtcSession::RequestChangeRendition(const ov::String &rendition_name)
 		return false;
 	}
 
-	if (rendition == GetCurrentRendition())
+	std::shared_ptr<const RtcRendition> adopted_rendition;
 	{
-		logtt("The rendition (%s) is already selected", rendition_name.CStr());
-		return true;
+		std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
+		if (_demand_closed)
+		{
+			return false;
+		}
+
+		if (rendition == _current_rendition)
+		{
+			if (_next_rendition != nullptr)
+			{
+				_next_rendition = nullptr;
+				PublishTrackDemandUnlocked();
+			}
+			logtt("The rendition (%s) is already selected", rendition_name.CStr());
+			return true;
+		}
+
+		// Before any selected video has been sent (or when video is rejected / audio-only),
+		// adopt immediately. Auto-playlist sessions otherwise all start on
+		// GetFirstRendition() (often Bypass) until the first keyframe after
+		// change_rendition — N viewers briefly force N× the top rung onto the wire.
+		if ((_video_payload_type == 0) ||
+			(_has_sent_video_packet.load(std::memory_order_acquire) == false && _next_rendition == nullptr))
+		{
+			_current_rendition = rendition;
+			_next_rendition	   = nullptr;
+			adopted_rendition  = _current_rendition;
+			PublishTrackDemandUnlocked();
+		}
+		else
+		{
+			_next_rendition = rendition;
+			PublishTrackDemandUnlocked();
+		}
 	}
 
-	SetNextRendition(rendition);
+	if (adopted_rendition != nullptr)
+	{
+		SendRenditionChanged(adopted_rendition);
+		logti("Session %u adopted rendition %s immediately",
+			  GetId(), rendition_name.CStr());
+	}
 
 	return true;
 }
 
 bool RtcSession::RequestChangeRendition(SwitchOver switch_over)
 {
-	// is changing
-	if (GetNextRendition() != nullptr)
+	if (_playlist == nullptr)
+	{
+		return false;
+	}
+
+	std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
+	if (_demand_closed || _next_rendition != nullptr || _current_rendition == nullptr)
 	{
 		return false;
 	}
@@ -386,29 +654,31 @@ bool RtcSession::RequestChangeRendition(SwitchOver switch_over)
 		next_rendition = _playlist->GetNextLowerBitrateRendition(_current_rendition);
 	}
 
-	if (next_rendition != nullptr)
-	{
-		SetNextRendition(next_rendition);
-	}
-	else
+	if (next_rendition == nullptr)
 	{
 		// No more higher/lower rendition
-		return false; 
+		return false;
 	}
+
+	_next_rendition = next_rendition;
+	PublishTrackDemandUnlocked();
 
 	return true;
 }
 
 bool RtcSession::SetAutoAbr(bool auto_abr)
 {
-	_auto_abr = auto_abr;
-	SendRenditionChanged(_current_rendition);
+	_auto_abr.store(auto_abr, std::memory_order_release);
+	if (auto current = GetCurrentRendition(); current != nullptr)
+	{
+		SendRenditionChanged(current);
+	}
 	return true;
 }
 
 void RtcSession::OnSignal(const std::shared_ptr<RtcBandwidthEstimatorSignal> &signal)
 {
-	if (_auto_abr == false)
+	if (_auto_abr.load(std::memory_order_acquire) == false)
 	{
 		return;
 	}
@@ -444,13 +714,25 @@ void RtcSession::OnSignal(const std::shared_ptr<RtcBandwidthEstimatorSignal> &si
 
 uint64_t RtcSession::GetCurrentBitrateBps() const
 {
-	auto current_bitrate = GetCurrentRendition()->GetBitrates();
-	return current_bitrate;
+	auto current_rendition = GetCurrentRendition();
+	if (current_rendition == nullptr)
+	{
+		return 0;
+	}
+	return current_rendition->GetBitrates();
 }
 
 uint64_t RtcSession::GetNextHigherBitrateBps() const
 {
+	if (_playlist == nullptr)
+	{
+		return 0;
+	}
 	auto current_rendition = GetCurrentRendition();
+	if (current_rendition == nullptr)
+	{
+		return 0;
+	}
 	auto next_higher_rendition = _playlist->GetNextHigherBitrateRendition(current_rendition);
 	if (next_higher_rendition != nullptr)
 	{
@@ -482,7 +764,7 @@ bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &play
 	json_response["type"]	 = "playlist";
 
 	// Message
-	json_response["message"] = playlist->ToJson(_auto_abr);
+	json_response["message"] = playlist->ToJson(_auto_abr.load(std::memory_order_acquire));
 
 	// The mid of each audio slot, in slot order, so the player can match a rendition's
 	// "audio_tracks" entry N to the transceiver that receives it
@@ -499,7 +781,7 @@ bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &play
 bool RtcSession::SendRenditionChanged(const std::shared_ptr<const RtcRendition> &rendition) const
 {
 	// A WHEP session has no signalling channel to notify
-	if (_ws_session == nullptr)
+	if (_ws_session == nullptr || rendition == nullptr)
 	{
 		return true;
 	}
@@ -520,7 +802,7 @@ bool RtcSession::SendRenditionChanged(const std::shared_ptr<const RtcRendition> 
 	Json::Value json_message;
 
 	json_message["rendition_name"] = rendition->GetName().CStr();
-	json_message["auto"]		   = _auto_abr;
+	json_message["auto"]		   = _auto_abr.load(std::memory_order_acquire);
 
 	json_response["message"]	   = json_message;
 
@@ -555,27 +837,36 @@ void RtcSession::OnMessageReceived(const std::any &message)
 	SendDataToPrevNode(data);
 }
 
-void RtcSession::ChangeRendition()
+void RtcSession::ChangeRendition(const std::shared_ptr<const RtcRendition> &expected_next)
 {
-	std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
-
-	if (_next_rendition == nullptr)
+	std::shared_ptr<const RtcRendition> committed_rendition;
 	{
-		return;
+		std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
+
+		if (_demand_closed || _next_rendition == nullptr || _next_rendition != expected_next)
+		{
+			return;
+		}
+
+		if (_next_rendition == _current_rendition)
+		{
+			_next_rendition = nullptr;
+			PublishTrackDemandUnlocked();
+			logtt("The rendition is already selected");
+			return;
+		}
+
+		_current_rendition	= _next_rendition;
+		_next_rendition		= nullptr;
+		committed_rendition = _current_rendition;
+
+		PublishTrackDemandUnlocked();
 	}
 
-	if (_next_rendition == _current_rendition)
+	if (committed_rendition != nullptr)
 	{
-		logtt("The rendition is already selected");
-		return;
+		SendRenditionChanged(committed_rendition);
 	}
-
-	_current_rendition = _next_rendition;
-	_next_rendition = nullptr;
-
-	lock.unlock();
-
-	SendRenditionChanged(_current_rendition);
 }
 
 bool RtcSession::IsNextRenditionAvailable() const
@@ -583,10 +874,88 @@ bool RtcSession::IsNextRenditionAvailable() const
 	return GetNextRendition() != nullptr;
 }
 
+bool RtcSession::HasActiveAudioTrack(const std::shared_ptr<const RtcRendition> &rendition) const
+{
+	if (rendition == nullptr || _audio_payload_type == 0)
+	{
+		return false;
+	}
+
+	const auto &audio_tracks = rendition->GetAudioTracks();
+	for (size_t slot_index = 0; slot_index < audio_tracks.size() && slot_index < _audio_slots.size(); slot_index++)
+	{
+		if (_audio_slots[slot_index].active && audio_tracks[slot_index] != nullptr)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 void RtcSession::SetNextRendition(const std::shared_ptr<const RtcRendition> &rendition)
 {
 	std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
+	if (_demand_closed)
+	{
+		return;
+	}
 	_next_rendition = rendition;
+	// Demand the target rung immediately so it is packetized before the
+	// keyframe switch (ChangeRendition) completes.
+	PublishTrackDemandUnlocked();
+}
+
+void RtcSession::PublishTrackDemand()
+{
+	std::unique_lock<std::shared_mutex> lock(_change_rendition_lock);
+	PublishTrackDemandUnlocked();
+}
+
+void RtcSession::PublishTrackDemandUnlocked()
+{
+	if (_demand_closed)
+	{
+		return;
+	}
+
+	auto rtc_stream = std::static_pointer_cast<RtcStream>(GetStream());
+	if (rtc_stream == nullptr)
+	{
+		return;
+	}
+
+	std::unordered_set<uint32_t> current_track_ids;
+	std::unordered_set<uint32_t> next_track_ids;
+	auto add_rendition_tracks = [this](const std::shared_ptr<const RtcRendition> &rendition,
+									   std::unordered_set<uint32_t> &track_ids) {
+		if (rendition == nullptr)
+		{
+			return;
+		}
+		// Only demand video if the player did not reject the m=video section
+		if (_video_payload_type != 0)
+		{
+			if (auto video = rendition->GetVideoTrack(); video != nullptr)
+			{
+				track_ids.insert(video->GetId());
+			}
+		}
+		// Demand every active audio slot (supports <WebRtcMultiAudioTrack> and
+		// skips audio slots rejected by the player)
+		const auto &audio_tracks = rendition->GetAudioTracks();
+		for (size_t slot_index = 0; slot_index < audio_tracks.size() && slot_index < _audio_slots.size(); slot_index++)
+		{
+			if (_audio_slots[slot_index].active && audio_tracks[slot_index] != nullptr)
+			{
+				track_ids.insert(audio_tracks[slot_index]->GetId());
+			}
+		}
+	};
+
+	add_rendition_tracks(_current_rendition, current_track_ids);
+	add_rendition_tracks(_next_rendition, next_track_ids);
+
+	rtc_stream->SetSessionDemandedTracks(pub::Session::GetSharedPtrAs<RtcSession>(), std::move(current_track_ids), std::move(next_track_ids), _red_enabled);
 }
 
 std::shared_ptr<const RtcRendition> RtcSession::GetCurrentRendition() const
@@ -625,20 +994,53 @@ bool RtcSession::IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_pa
 	// Check if need to change rendition
 	if (reserved_rendition != nullptr)
 	{
-		// Try to change rendition
-		// At the first packet of a keyframe of the next rendition, so the viewer gets the whole frame
-		if (reserved_rendition->GetVideoTrack() != nullptr && reserved_rendition->GetVideoTrack()->GetId() == rtp_packet->GetTrackId() && rtp_packet->IsKeyframe() && rtp_packet->IsFirstPacketOfFrame())
+		const bool video_negotiated = (_video_payload_type != 0);
+		if (video_negotiated && reserved_rendition->GetVideoTrack() != nullptr)
 		{
-			ChangeRendition();
+			// Try to change rendition at the first packet of a keyframe of the next rendition,
+			// so the viewer gets the whole frame.
+			if (reserved_rendition->GetVideoTrack()->GetId() == rtp_packet->GetTrackId() &&
+				rtp_packet->IsKeyframe() && rtp_packet->IsFirstPacketOfFrame())
+			{
+				ChangeRendition(reserved_rendition);
+			}
 		}
-		// Can change rendition immediately if next rendition has only audio track
-		else if (reserved_rendition->GetVideoTrack() == nullptr)
+		else
 		{
-			ChangeRendition();
+			// Video was either rejected by the player (_video_payload_type == 0) or the next
+			// rendition has no video track. Switch immediately on any active negotiated audio slot
+			// (even if slot 0 is rejected and a later slot is active), or immediately if no active
+			// audio track exists for the target rendition.
+			bool can_switch = false;
+			if (rtp_packet->IsVideoPacket() == false)
+			{
+				const auto next_slot = reserved_rendition->GetAudioSlotIndex(rtp_packet->GetTrackId());
+				if (next_slot >= 0 &&
+					static_cast<size_t>(next_slot) < _audio_slots.size() &&
+					_audio_slots[next_slot].active &&
+					rtp_packet->PayloadType() == _audio_payload_type)
+				{
+					can_switch = true;
+				}
+			}
+
+			if (!can_switch && HasActiveAudioTrack(reserved_rendition) == false)
+			{
+				can_switch = true;
+			}
+
+			if (can_switch)
+			{
+				ChangeRendition(reserved_rendition);
+			}
 		}
 	}
 
-	auto current_rendition	  = GetCurrentRendition();
+	auto current_rendition = GetCurrentRendition();
+	if (current_rendition == nullptr)
+	{
+		return false;
+	}
 	uint32_t rtp_payload_type = rtp_packet->PayloadType();
 
 	if (rtp_packet->IsVideoPacket() == false)
@@ -680,7 +1082,45 @@ bool RtcSession::IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_pa
 
 void RtcSession::SendOutgoingData(const std::any &packet)
 {
-	//It must not be called during start and stop.
+	std::shared_ptr<RtpPacket> session_packet;
+	try
+	{
+		session_packet = std::any_cast<std::shared_ptr<RtpPacket>>(packet);
+	}
+	catch (const std::bad_any_cast &e)
+	{
+		logtt("An incorrect type of packet was input from the stream.");
+		return;
+	}
+
+	if (session_packet == nullptr)
+	{
+		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(_send_queue_mutex);
+		if (_send_queue_open == false)
+		{
+			return;
+		}
+
+		while (_send_queue.size() >= kHardDropQueuePackets)
+		{
+			_send_queue.pop_front();
+			_send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		_send_queue.push_back(std::move(session_packet));
+	}
+
+	_send_enqueued.fetch_add(1, std::memory_order_relaxed);
+	_send_queue_cv.notify_one();
+}
+
+void RtcSession::ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_packet)
+{
+	// It must not be called during start and stop.
 	std::shared_lock<std::shared_mutex> lock(_start_stop_lock);
 
 	if (pub::Session::GetState() != SessionState::Started)
@@ -696,19 +1136,15 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		return;
 	}
 
-	std::shared_ptr<RtpPacket> session_packet;
-
-	try
+	if (session_packet == nullptr)
 	{
-		session_packet = std::any_cast<std::shared_ptr<RtpPacket>>(packet);
-		if (session_packet == nullptr)
-		{
-			return;
-		}
+		return;
 	}
-	catch (const std::bad_any_cast &e)
+
+	// Gate media sends until DTLS/SRTP key material is installed so sequence numbers,
+	// NACK logs, and stats do not advance while SRTP cannot protect packets yet.
+	if (_srtp_transport != nullptr && _srtp_transport->IsReady() == false)
 	{
-		logtt("An incorrect type of packet was input from the stream.");
 		return;
 	}
 
@@ -719,13 +1155,65 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		return;
 	}
 
-	// RTP Session must be copied and sent because data is altered due to SRTP.
-	auto copy_packet = std::make_shared<RtpPacket>(*session_packet);
+	const bool is_video		= session_packet->IsVideoPacket();
+	const bool is_fec		= session_packet->IsUlpfec();
+	const bool is_key_media = is_video && session_packet->IsKeyframe() && (is_fec == false);
+
+	// Start/extend keyframe drain window (media + trailing FEC of same timestamp).
+	if (is_key_media && session_packet->IsFirstPacketOfFrame())
+	{
+		if (_kf_drain_active)
+		{
+			FinishKeyframeDrain("new_keyframe");
+		}
+		_kf_drain_active	  = true;
+		_kf_drain_seen_marker = false;
+		_kf_drain_timestamp	  = session_packet->Timestamp();
+		_kf_drain_start		  = std::chrono::steady_clock::now();
+		_kf_drain_packets	  = 0;
+		_kf_drain_fec_packets = 0;
+		_kf_drain_bytes		  = 0;
+		_kf_drain_copy_ns	  = 0;
+		_kf_drain_send_ns	  = 0;
+		_kf_drain_q_start	  = GetSendQueueSize();
+		_kf_drain_max_age_ms  = 0;
+	}
+	else if (_kf_drain_active && is_video &&
+			 session_packet->Timestamp() != _kf_drain_timestamp)
+	{
+		FinishKeyframeDrain("ts_change");
+	}
+
+	if (_kf_drain_active)
+	{
+		const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+								std::chrono::system_clock::now() - session_packet->GetCreatedTime())
+								.count();
+		if (age_ms > _kf_drain_max_age_ms)
+		{
+			_kf_drain_max_age_ms = age_ms;
+		}
+	}
+
+	// Capture stream-side sequence number and payload type BEFORE mutating our per-session copy.
+	const uint16_t origin_sequence_number = session_packet->SequenceNumber();
+	const uint8_t origin_payload_type	  = session_packet->PayloadType();
+	const bool is_marker				  = session_packet->Marker();
+
+	// Always clone into a freshly-owned per-session packet before mutating headers,
+	// payloads, or SRTP encryption in place — stream packets may be shared with RTX
+	// history or other sessions, and use_count() == 1 is not race-free across threads.
+	const auto t_copy0 = std::chrono::steady_clock::now();
+	auto send_packet   = std::make_shared<RtpPacket>(*session_packet);
+	const auto copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+							 std::chrono::steady_clock::now() - t_copy0)
+							 .count();
 
 	bool media_transport_cc_enabled = false;
-	if (copy_packet->IsVideoPacket())
+	if (is_video)
 	{
-		copy_packet->SetSequenceNumber(_video_rtp_sequence_number++);
+		send_packet->SetSequenceNumber(_video_rtp_sequence_number++);
+		_has_sent_video_packet.store(true, std::memory_order_release);
 		media_transport_cc_enabled = _video_transport_cc_enabled;
 	}
 	else
@@ -734,48 +1222,50 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		// timestamp stays the track's PTS, and the RTCP SR maps it to the same PTS-based NTP
 		// clock as the video, so the player can sync every audio slot with the video.
 		auto &slot = _audio_slots[audio_slot_index];
-		copy_packet->SetSsrc(slot.ssrc);
-		copy_packet->SetSequenceNumber(slot.rtp_sequence_number++);
+		send_packet->SetSsrc(slot.ssrc);
+		send_packet->SetSequenceNumber(slot.rtp_sequence_number++);
 		media_transport_cc_enabled = slot.transport_cc_enabled;
 	}
 
-	if (copy_packet->IsUlpfec())
+	if (is_fec)
 	{
 		// The FEC header names its packets in the stream's numbering, and the frame's packets went out just before it
-		UlpfecGenerator::ShiftSequenceNumberBase(copy_packet.get(), static_cast<uint16_t>(copy_packet->SequenceNumber() - session_packet->SequenceNumber()));
+		UlpfecGenerator::ShiftSequenceNumberBase(send_packet.get(), static_cast<uint16_t>(send_packet->SequenceNumber() - origin_sequence_number));
 	}
 
 	// Set transport-wide sequence number
-	
 	if (media_transport_cc_enabled)
 	{
-		 SetTransportWideSequenceNumber(copy_packet, _wide_sequence_number);
+		SetTransportWideSequenceNumber(send_packet, _wide_sequence_number);
 	}
 
-	SetAbsSendTime(copy_packet, ov::Clock::NowMSec());
+	SetAbsSendTime(send_packet, ov::Clock::NowMSec());
 
 	// WHEP: into the player's payload types and extension ids (after the extensions above are written)
 	if (_rtp_rewrite_rule != nullptr)
 	{
-		_rtp_rewrite_rule->Apply(*copy_packet, copy_packet->IsVideoPacket());
+		_rtp_rewrite_rule->Apply(*send_packet, is_video);
 	}
 
+	const auto t_send0 = std::chrono::steady_clock::now();
 	// rtp_rtcp -> srtp -> dtls -> Edge Node(RtcSession)
-	// Packet loss simulation codes
-	// if (ov::Random::GenerateUInt32(1, 33) != 10)
-	bool sent = _rtp_rtcp->SendRtpPacket(copy_packet);
-	if (sent && copy_packet->IsLastPacketOfFrame() && mon::openmetrics::FrameLatencyManager::GetInstance()->IsEnabled())
+	bool sent		   = _rtp_rtcp->SendRtpPacket(send_packet);
+	const auto send_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+							 std::chrono::steady_clock::now() - t_send0)
+							 .count();
+
+	if (sent && send_packet->IsLastPacketOfFrame() && mon::openmetrics::FrameLatencyManager::GetInstance()->IsEnabled())
 	{
-		const auto &stamps = copy_packet->GetFrameLatencyStamps();
+		const auto &stamps = send_packet->GetFrameLatencyStamps();
 		if (stamps.arrival_us > 0)
 		{
 			auto stream_ptr = GetStream();
 			if (stream_ptr != nullptr)
 			{
-				auto media_type = copy_packet->IsVideoPacket() ? cmn::MediaType::Video : cmn::MediaType::Audio;
+				auto media_type = is_video ? cmn::MediaType::Video : cmn::MediaType::Audio;
 				mon::openmetrics::FrameLatencyManager::GetInstance()->OnWebRtcFrameSent(
 					*stream_ptr,
-					copy_packet->GetTrackId(),
+					send_packet->GetTrackId(),
 					media_type,
 					GetId(),
 					stamps,
@@ -785,20 +1275,66 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		}
 	}
 
-	RecordRtpSent(copy_packet, session_packet->SequenceNumber(), media_transport_cc_enabled ? _wide_sequence_number : 0, session_packet->PayloadType());
+	if (is_video && (is_fec == false))
+	{
+		const auto gap_ms = _have_sent_video
+								? std::chrono::duration_cast<std::chrono::milliseconds>(
+									  t_send0 - _last_video_sent)
+									  .count()
+								: 0;
+		if (_have_sent_video && gap_ms >= 200 &&
+			(t_send0 - _last_send_gap_warn) >= std::chrono::milliseconds(500))
+		{
+			_last_send_gap_warn = t_send0;
+			logtw("RtcSendGap session=%u gap_ms=%lld queue=%zu key=%s age_ms=%lld",
+				  GetId(), static_cast<long long>(gap_ms), GetSendQueueSize(),
+				  is_key_media ? "true" : "false",
+				  static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+											 std::chrono::system_clock::now() -
+											 send_packet->GetCreatedTime())
+											 .count()));
+		}
+		_last_video_sent = t_send0;
+		_have_sent_video = true;
+	}
+
+	RecordRtpSent(send_packet, origin_sequence_number, media_transport_cc_enabled ? _wide_sequence_number : 0, origin_payload_type);
 
 	if (media_transport_cc_enabled)
 	{
 		if (_bandwidth_estimator != nullptr)
 		{
-			_bandwidth_estimator->OnRtpSent(_wide_sequence_number, copy_packet);
+			_bandwidth_estimator->OnRtpSent(_wide_sequence_number, send_packet);
 		}
 
 		_wide_sequence_number++;
 	}
 
-	RecordSentBytes(copy_packet->GetDataLength());
-	MonitorInstance->IncreaseBytesOut(*GetStream(), PublisherType::Webrtc, copy_packet->GetDataLength());
+	if (sent)
+	{
+		RecordSentBytes(send_packet->GetDataLength());
+		if (auto stream_ptr = GetStream(); stream_ptr != nullptr)
+		{
+			MonitorInstance->IncreaseBytesOut(*stream_ptr, PublisherType::Webrtc, send_packet->GetDataLength());
+		}
+	}
+
+	if (_kf_drain_active)
+	{
+		_kf_drain_packets++;
+		_kf_drain_bytes += send_packet->GetDataLength();
+		_kf_drain_copy_ns += static_cast<uint64_t>(copy_ns);
+		_kf_drain_send_ns += static_cast<uint64_t>(send_ns);
+		if (is_fec)
+		{
+			_kf_drain_fec_packets++;
+		}
+		if (is_key_media && is_marker)
+		{
+			_kf_drain_seen_marker = true;
+		}
+		// Drain ends on timestamp change (next frame) — see top of this function.
+	}
 }
 
 bool RtcSession::SetTransportWideSequenceNumber(const std::shared_ptr<RtpPacket> &rtp_packet, uint16_t wide_sequence_number)
@@ -1033,7 +1569,7 @@ bool RtcSession::OnDataReceivedFromPrevNode(NodeType from_node, const std::share
 		return false;
 	}
 
-	return _ice_port->Send(_ice_session_id, data);
+	return _ice_port->Send(_ice_session_id, data, s_is_rtc_send_thread);
 }
 
 // RtcSession Node has not a lower node so it will not be called

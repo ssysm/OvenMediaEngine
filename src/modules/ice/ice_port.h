@@ -81,7 +81,7 @@ public:
 
 	bool Send(session_id_t session_id, const std::shared_ptr<RtpPacket> &packet);
 	bool Send(session_id_t session_id, const std::shared_ptr<RtcpPacket> &packet);
-	bool Send(session_id_t session_id, const std::shared_ptr<const ov::Data> &data);
+	bool Send(session_id_t session_id, const std::shared_ptr<const ov::Data> &data, bool allow_inline_retry = false);
 
 	std::optional<double> GetSessionStunRttSeconds(session_id_t session_id);
 	std::shared_ptr<ov::Socket> GetSessionActiveSocket(session_id_t session_id);

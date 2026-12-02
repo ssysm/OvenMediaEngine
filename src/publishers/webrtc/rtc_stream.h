@@ -15,9 +15,17 @@
 #include <modules/ice/ice_port.h>
 #include <modules/pacer/adaptive_delay_controller.h>
 #include <modules/pacer/frame_pacer.h>
+#include <modules/pacer/pace_group_map.h>
 #include <modules/rtp_rtcp/rtp_history.h>
 #include <modules/rtp_rtcp/rtp_rtcp_defines.h>
 #include <modules/sdp/session_description.h>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "rtc_playlist.h"
 #include "rtc_session.h"
@@ -56,10 +64,28 @@ public:
 
 	std::shared_ptr<RtxRtpPacket> GetRtxRtpPacket(uint32_t track_id, uint8_t origin_payload_type, uint16_t origin_sequence_number);
 
+	// Demand-based packetize/pace: only tracks selected by >= 1 session enter
+	// the pacer / packetizer. Current-rendition tracks are fully packetized;
+	// pending-next tracks are keyframe-only until the ABR cut (sessions drop
+	// non-keyframes of next via IsSelectedPacket anyway).
+	void SetSessionDemandedTracks(const std::shared_ptr<RtcSession> &session,
+								  std::unordered_set<uint32_t> current_track_ids,
+								  std::unordered_set<uint32_t> next_track_ids,
+								  bool red_enabled);
+	void ClearSessionDemandedTracks(session_id_t session_id);
+	bool IsTrackDemanded(uint32_t track_id) const;
+	bool IsTrackFullyDemanded(uint32_t track_id) const;
+	// Whether a video frame of this track is packetized at all (see _pending_rung_keyframe_at)
+	bool PassesDemandFilter(uint32_t track_id, bool is_keyframe, std::chrono::steady_clock::time_point now);
+	std::chrono::milliseconds GetPendingRungHoldWindow(uint32_t track_id) const;
+
 	// RtpRtcpPacketizerInterface Implementation
 	bool OnRtpPacketized(std::shared_ptr<RtpPacket> packet) override;
 
 private:
+	void RebuildDemandedTracksUnlocked();
+	void LogDemandedTracksUnlocked() const;
+	bool HasSessionDemand() const;
 	bool Start() override;
 	bool Stop() override;
 	// TODO(Getroot): a running session cannot adopt a codec change today; renegotiating the SDP on a codec change would allow it
@@ -106,7 +132,8 @@ private:
 	ov::String _msid;
 	ov::String _cname;
 
-	// VP8 Picture ID (per track)
+	// VP8 Picture ID (per track, guarded because PaceGroup packetize threads run concurrently)
+	std::mutex _vp8_picture_id_mutex;
 	std::map<uint32_t, uint16_t> _vp8_picture_id_map;
 
 	std::shared_ptr<Certificate> _certificate;
@@ -128,21 +155,70 @@ private:
 	int _playout_delay_min		= 0;
 	int _playout_delay_max		= 0;
 
-	bool _pacer_enabled = false;
+	// Enabled when pace groups are created (always in production when workers > 0
+	// or JitterBuffer is enabled): packetize runs on per-rung PaceGroup threads.
+	// <JitterBuffer> only enables AdaptiveDelay hold.
+	bool _pacer_enabled			= false;
+	bool _jitter_buffer_enabled = false;
+	int _jitter_buffer_min_ms	= 20;
+	int _jitter_buffer_max_ms	= 500;
 
 	bool _transport_cc_enabled = false;
 	bool _remb_enabled		   = false;
 
 	uint32_t _worker_count = 0;
 
-	// Per-stream scheduler shared by all FramePacers (one worker thread).
-	std::shared_ptr<ov::DelayQueue> _pacer_scheduler;
+	// Per-pace-group resources (one DelayQueue for release timing + one
+	// packetize worker thread + AdaptiveDelay per video rung; audio joins a
+	// video group only when uniquely paired — see BuildPaceGroupMap).
+	// Packetize (esp. RED/ULPFEC on 4K) must not run on the DelayQueue thread
+	// or a single keyframe stalls every subsequently-due frame in the group.
+	struct PaceGroup
+	{
+		std::shared_ptr<ov::DelayQueue> scheduler;
+		std::shared_ptr<AdaptiveDelayController> adaptive;
+		ov::Queue<std::shared_ptr<MediaPacket>> packetize_queue{nullptr, 0};
+		std::thread packetize_thread;
+		std::atomic<bool> packetize_running{false};
+	};
+	std::map<uint32_t, std::shared_ptr<PaceGroup>> _pace_groups;
 	std::map<uint32_t, std::shared_ptr<FramePacer>> _pacers;
-	std::shared_mutex _pacers_lock;
+	mutable std::shared_mutex _pacers_lock;
+	std::atomic<bool> _stopping{false};
 
-	// Stream-shared adaptive delay controller used by the frame pacers.
-	std::shared_ptr<AdaptiveDelayController> _adaptive_delay_controller;
 	ov::Queue<std::shared_ptr<MediaPacket>> _initial_media_packet_buffer;
+
+	struct SessionTrackDemand
+	{
+		std::weak_ptr<RtcSession> session;
+		std::unordered_set<uint32_t> current_track_ids;
+		std::unordered_set<uint32_t> next_track_ids;
+		bool red_enabled = false;
+	};
+	std::unordered_map<session_id_t, SessionTrackDemand> _session_demanded_tracks;
+	// Union of every session's current-rendition tracks (full packetize).
+	std::unordered_set<uint32_t> _fully_demanded_tracks;
+	// Union of current + next (anything that may be packetized at all).
+	std::unordered_set<uint32_t> _demanded_tracks;
+	// track_id -> sessions that currently or pending-next need that track
+	std::unordered_map<uint32_t, std::unordered_set<session_id_t>> _track_interested_sessions;
+	mutable std::shared_mutex _demand_lock;
+	// A pending ABR target is packetized from its keyframe on: the session switches only when that
+	// keyframe leaves the pacer, and frames arriving meanwhile would otherwise be cut as keyframe-only.
+	// The first viewer to switch to an unwatched rung then lacked the frame after the keyframe, and
+	// decoded every later frame against the wrong reference until the next keyframe. Bounded by
+	// max(kMinPendingRungHold, max_pacing_delay + kPendingRungHoldHeadroom) in case no session switches.
+	static constexpr std::chrono::milliseconds kMinPendingRungHold{1000};
+	static constexpr std::chrono::milliseconds kPendingRungHoldHeadroom{1500};
+	std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> _pending_rung_keyframe_at;
+	std::mutex _pending_rung_lock;
+
+	// B-frames (PTS stepping back in decode order) on a WebRTC video track: warned once per track.
+	// Chrome's software H.264 decoder takes one frame out per frame in and treats the reorder delay
+	// as an error, and Chrome falls back to it for good after any hardware decode error.
+	std::unordered_map<uint32_t, int64_t> _last_video_pts;
+	std::unordered_set<uint32_t> _bframe_warned_tracks;
+	std::mutex _bframe_check_lock;
 
 	ov::String _default_playlist_name;
 
@@ -153,6 +229,4 @@ private:
 	// Playlist File Name : RtcPlaylist
 	std::map<ov::String, std::shared_ptr<const RtcMasterPlaylist>> _rtc_master_playlist_map;
 	std::shared_mutex _rtc_master_playlist_map_lock;
-
-	FrameLatencyStamps _current_packetize_latency_stamps;
 };

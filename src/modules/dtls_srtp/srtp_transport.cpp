@@ -23,14 +23,23 @@ SrtpTransport::~SrtpTransport()
 
 bool SrtpTransport::Stop()
 {
-	if(_send_session != nullptr)
+	std::shared_ptr<SrtpAdapter> send_session;
+	std::shared_ptr<SrtpAdapter> recv_session;
 	{
-		_send_session->Release();
+		std::lock_guard<std::mutex> lock(_session_mutex);
+		_ready.store(false, std::memory_order_release);
+		send_session = std::move(_send_session);
+		recv_session = std::move(_recv_session);
 	}
 
-	if(_recv_session != nullptr)
+	if (send_session != nullptr)
 	{
-		_recv_session->Release();
+		send_session->Release();
+	}
+
+	if (recv_session != nullptr)
+	{
+		recv_session->Release();
 	}
 
 	return Node::Stop();
@@ -44,24 +53,30 @@ bool SrtpTransport::OnDataReceivedFromPrevNode(NodeType from_node, const std::sh
 		return false;
 	}
 
-	if(!_send_session)
+	std::shared_ptr<SrtpAdapter> send_session;
+	{
+		std::lock_guard<std::mutex> lock(_session_mutex);
+		send_session = _send_session;
+	}
+
+	if (send_session == nullptr)
 	{
 		return false;
 	}
 	
 	if(from_node == NodeType::Rtp)
 	{
-		if(!_send_session->ProtectRtp(data))
+		if (!send_session->ProtectRtp(data))
 		{
 			return false;
 		}
 	}
 	else if(from_node == NodeType::Rtcp)
 	{
-		 if(!_send_session->ProtectRtcp(data))
-		 {
+		if (!send_session->ProtectRtcp(data))
+		{
 			return false;
-		 }
+		}
 	}
 	else
 	{
@@ -80,7 +95,13 @@ bool SrtpTransport::OnDataReceivedFromNextNode(NodeType from_node, const std::sh
 		return false;
 	}
 
-	if(_recv_session == nullptr)
+	std::shared_ptr<SrtpAdapter> recv_session;
+	{
+		std::lock_guard<std::mutex> lock(_session_mutex);
+		recv_session = _recv_session;
+	}
+
+	if (recv_session == nullptr)
 	{
 		return false;
 	}
@@ -101,7 +122,7 @@ bool SrtpTransport::OnDataReceivedFromNextNode(NodeType from_node, const std::sh
 	// RTCP
 	if(payload_type >= 192 && payload_type <= 223)
 	{
-		if(!_recv_session->UnprotectRtcp(decode_data))
+		if (!recv_session->UnprotectRtcp(decode_data))
 		{
 			logtt("RTCP unprotected fail");
 			return false;
@@ -112,7 +133,7 @@ bool SrtpTransport::OnDataReceivedFromNextNode(NodeType from_node, const std::sh
 	// RTP
 	else
 	{
-		if(!_recv_session->UnprotectRtp(decode_data))
+		if (!recv_session->UnprotectRtp(decode_data))
 		{
 			logtt("RTP unprotected fail");
 			return false;
@@ -128,36 +149,43 @@ bool SrtpTransport::OnDataReceivedFromNextNode(NodeType from_node, const std::sh
 // Initialize SRTP
 bool SrtpTransport::SetKeyMaterial(uint64_t crypto_suite, std::shared_ptr<ov::Data> server_key, std::shared_ptr<ov::Data> client_key)
 {
-	if(_send_session || _recv_session)
 	{
-		return false;
+		std::lock_guard<std::mutex> lock(_session_mutex);
+		if (_send_session != nullptr || _recv_session != nullptr)
+		{
+			return false;
+		}
 	}
 
 	logtt("Try to set key material");
 
-	_send_session = std::make_shared<SrtpAdapter>();
-	if(_send_session == nullptr)
+	auto send_session = std::make_shared<SrtpAdapter>();
+	if (!send_session->SetKey(ssrc_any_outbound, crypto_suite, server_key))
 	{
-		logte("Create srtp adapter failed");
+		send_session->Release();
 		return false;
 	}
 
-	if(!_send_session->SetKey(ssrc_any_outbound, crypto_suite, server_key))
+	auto recv_session = std::make_shared<SrtpAdapter>();
+	if (!recv_session->SetKey(ssrc_any_inbound, crypto_suite, client_key))
 	{
+		send_session->Release();
+		recv_session->Release();
 		return false;
 	}
 
-	_recv_session = std::make_shared<SrtpAdapter>();
-	if(_recv_session == nullptr)
 	{
-		_send_session.reset();
-		_send_session = nullptr;
-		return false;
-	}
+		std::lock_guard<std::mutex> lock(_session_mutex);
+		if (_send_session != nullptr || _recv_session != nullptr || GetNodeState() == ov::Node::NodeState::Stopped)
+		{
+			send_session->Release();
+			recv_session->Release();
+			return false;
+		}
 
-	if(!_recv_session->SetKey(ssrc_any_inbound, crypto_suite, client_key))
-	{
-		return false;
+		_send_session = std::move(send_session);
+		_recv_session = std::move(recv_session);
+		_ready.store(true, std::memory_order_release);
 	}
 
 	return true;

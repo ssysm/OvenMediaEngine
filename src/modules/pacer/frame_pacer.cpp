@@ -5,6 +5,8 @@
 //==============================================================================
 #include "frame_pacer.h"
 
+#include <base/info/media_track.h>
+
 #include <algorithm>
 #include <vector>
 
@@ -50,6 +52,13 @@ void FramePacer::SetAdaptiveController(std::shared_ptr<AdaptiveDelayController> 
 	_adaptive_controller = std::move(controller);
 }
 
+uint32_t FramePacer::GetCurrentDelayMs() const
+{
+	return _adaptive_controller
+			   ? static_cast<uint32_t>(std::max(0, _adaptive_controller->GetCurrentDelayMs()))
+			   : _fallback_delay_ms;
+}
+
 void FramePacer::Push(const std::shared_ptr<MediaPacket> &packet,
 					  std::chrono::steady_clock::time_point arrival_time)
 {
@@ -58,138 +67,219 @@ void FramePacer::Push(const std::shared_ptr<MediaPacket> &packet,
 		return;
 	}
 
-	int after_ms = 0;
+	int64_t hold_ms				= 0;
+	uint32_t effective_delay_ms = 0;
 
-	bool warn_drift					= false;
-	bool warn_drift_was_calibrated	= false;
-	int64_t warn_drift_lateness		= 0;
-	int64_t warn_drift_delta		= 0;
-	uint32_t warn_drift_delay		= 0;
-	uint32_t warn_drift_track		= 0;
+	bool warn_drift				   = false;
+	bool warn_backward			   = false;
+	bool warn_drift_was_calibrated = false;
+	int64_t warn_drift_lateness	   = 0;
+	int64_t warn_drift_delta	   = 0;
+	uint32_t warn_drift_delay	   = 0;
+	uint32_t warn_drift_track	   = 0;
 
-	bool calibrated			   = false;
-	int64_t calib_shift_ms	   = 0;
-	size_t calib_sample_count  = 0;
-	uint32_t calib_track_id	   = 0;
+	bool calibrated			  = false;
+	int64_t calib_shift_ms	  = 0;
+	size_t calib_sample_count = 0;
+	uint32_t calib_track_id	  = 0;
 
 	{
 		ov::LockGuard<ov::Mutex> lock(_mu);
 
 		auto now = arrival_time;
 
+		int64_t tb_num = _timebase_num;
+		int64_t tb_den = _timebase_den;
+		if (auto track = packet->GetTrack(); track != nullptr && track->GetTimeBase().GetDen() != 0)
+		{
+			tb_num = track->GetTimeBase().GetNum();
+			tb_den = track->GetTimeBase().GetDen();
+		}
+
 		// Anchor reset on first push or after long idle. Uses current frame
 		// as a provisional anchor; calibration shifts it to the median.
-		if (!_anchor_set || (now - _last_push) > kAnchorIdleResetThreshold)
-		{
-			int64_t pts_us = (_timebase_den == 0)
-								 ? 0
-								 : static_cast<int64_t>(static_cast<double>(packet->GetPts()) *
-														static_cast<double>(_timebase_num) * 1000000.0 /
-														static_cast<double>(_timebase_den));
-			_anchor_pts_us			= pts_us;
-			_anchor_arrival			= now;
-			_anchor_set				= true;
-			_anchor_calibrated		= false;
-			_calibration_samples_ms.clear();
-			_calibration_attempts	= 0;
-		}
-		_last_push = now;
-
-		int64_t pts_us = (_timebase_den == 0)
+		// Pace on DTS, not PTS: with B-frames PTS is not monotonic in decode
+		// order, and PTS-derived targets would reorder frames on the wire.
+		int64_t dts_us = (tb_den == 0)
 							 ? 0
-							 : static_cast<int64_t>(static_cast<double>(packet->GetPts()) *
-													static_cast<double>(_timebase_num) * 1000000.0 /
-													static_cast<double>(_timebase_den));
-		int64_t pts_diff_us = pts_us - _anchor_pts_us;
+							 : static_cast<int64_t>(static_cast<double>(packet->GetDts()) *
+													static_cast<double>(tb_num) * 1000000.0 /
+													static_cast<double>(tb_den));
 
-		// Lateness vs anchor-based expected arrival (in ms)
-		auto expected_arrival = _anchor_arrival + std::chrono::microseconds(pts_diff_us);
-		int64_t lateness_ms	  = std::chrono::duration_cast<std::chrono::milliseconds>(now - expected_arrival).count();
+		effective_delay_ms = GetCurrentDelayMs();
+		const bool adaptive_enabled = (_adaptive_controller != nullptr);
 
-		uint32_t effective_delay_ms = _adaptive_controller
-										  ? static_cast<uint32_t>(_adaptive_controller->GetCurrentDelayMs())
-										  : _fallback_delay_ms;
-
-		auto target = expected_arrival + std::chrono::milliseconds(effective_delay_ms);
-
-		auto delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
-
-		// Anchor drift safety. Reset if target sits too far in the future.
-		if (effective_delay_ms > 0 &&
-			delta_ms > static_cast<int64_t>(effective_delay_ms) * kAnchorDriftMultiplier)
+		// Hold disabled and no adaptive controller: keep decode-order pending queue
+		// with zero wall-clock hold. When adaptive_enabled is true (e.g. Min=0, Max>0),
+		// still track lateness and feed AdaptiveDelayController so delay can adapt upward.
+		if (effective_delay_ms == 0 && !adaptive_enabled)
 		{
+			_last_push = now;
+			_last_dts_us = dts_us;
+			if (!_anchor_set)
+			{
+				_anchor_dts_us	= dts_us;
+				_anchor_arrival = now;
+				_anchor_set		= true;
+			}
+			hold_ms = 0;
+		}
+		else if (!_anchor_set || (now - _last_push) > kAnchorIdleResetThreshold)
+		{
+			_anchor_dts_us		  = dts_us;
+			_last_dts_us		  = dts_us;
+			_anchor_arrival		  = now;
+			_anchor_set			  = true;
+			_anchor_calibrated	  = false;
+			_calibration_samples_ms.clear();
+			_calibration_attempts = 0;
+			_last_push			  = now;
+			hold_ms				  = static_cast<int64_t>(effective_delay_ms);
+		}
+		else if (dts_us < _last_dts_us)
+		{
+			// Backward DTS discontinuity (timestamp wrap or source restart): reset anchor
+			// instead of feeding bogus huge positive lateness into AdaptiveDelayController
+			// or permanently clamping all future frames to 0ms delay.
 			if ((now - _last_drift_warn) >= kWarnThrottle)
 			{
-				_last_drift_warn			= now;
-				warn_drift					= true;
-				warn_drift_was_calibrated	= _anchor_calibrated;
-				warn_drift_lateness			= lateness_ms;
-				warn_drift_delta			= delta_ms;
-				warn_drift_delay			= effective_delay_ms;
-				warn_drift_track			= packet->GetTrackId();
+				_last_drift_warn		  = now;
+				warn_backward			  = true;
+				warn_drift_was_calibrated = _anchor_calibrated;
+				warn_drift_lateness		  = (dts_us - _last_dts_us) / 1000;
+				warn_drift_delay		  = effective_delay_ms;
+				warn_drift_track		  = packet->GetTrackId();
 			}
 
-			_anchor_pts_us			= pts_us;
-			_anchor_arrival			= now;
-			delta_ms				= effective_delay_ms;
-			lateness_ms				= 0;
-			_anchor_calibrated		= false;
+			_anchor_dts_us		  = dts_us;
+			_last_dts_us		  = dts_us;
+			_anchor_arrival		  = now;
+			_anchor_calibrated	  = false;
 			_calibration_samples_ms.clear();
-			_calibration_attempts	= 0;
+			_calibration_attempts = 0;
+			_last_push			  = now;
+			hold_ms				  = static_cast<int64_t>(effective_delay_ms);
 		}
-		else if (!_anchor_calibrated)
+		else
 		{
-			_calibration_attempts++;
+			_last_push	 = now;
+			_last_dts_us = dts_us;
 
-			// Outlier guard: drop positive spikes above the smoothing ceiling
-			// so they don't pull the median. Negatives stay (they're part of
-			// the burst pattern; runaways trigger drift reset above).
-			int64_t calib_outlier_max = _adaptive_controller
-											? static_cast<int64_t>(_adaptive_controller->GetMaxDelayMs())
-											: static_cast<int64_t>(_fallback_delay_ms);
-			if (lateness_ms <= calib_outlier_max)
-			{
-				_calibration_samples_ms.push_back(lateness_ms);
-			}
+			int64_t dts_diff_us = dts_us - _anchor_dts_us;
 
-			// Calibrate when enough valid samples, or when timeout fires
-			// (force-completes calibration so we don't spin forever on
-			// pervasively over-ceiling jitter).
-			bool enough  = _calibration_samples_ms.size() >= kCalibrationFrames;
-			bool timeout = _calibration_attempts >= kCalibrationMaxAttempts;
-			if (enough || timeout)
+			// Lateness vs anchor-based expected arrival (in ms)
+			auto expected_arrival = _anchor_arrival + std::chrono::microseconds(dts_diff_us);
+			int64_t lateness_ms	  = std::chrono::duration_cast<std::chrono::milliseconds>(now - expected_arrival).count();
+
+			auto target = expected_arrival + std::chrono::milliseconds(effective_delay_ms);
+
+			auto delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+
+			// Anchor drift safety. Floor at 250ms so delay=0 / small delay cannot
+			// schedule frames seconds into the future without resetting.
+			constexpr int64_t kMinDriftLimitMs = 250;
+			const int64_t drift_limit_ms =
+				std::max<int64_t>(static_cast<int64_t>(effective_delay_ms) * kAnchorDriftMultiplier,
+								  kMinDriftLimitMs);
+			if (delta_ms > drift_limit_ms)
 			{
-				int64_t median_ms = 0;
-				if (!_calibration_samples_ms.empty())
+				if ((now - _last_drift_warn) >= kWarnThrottle)
 				{
-					auto mid = _calibration_samples_ms.begin() + _calibration_samples_ms.size() / 2;
-					std::nth_element(_calibration_samples_ms.begin(), mid, _calibration_samples_ms.end());
-					median_ms = *mid;
-
-					_anchor_arrival += std::chrono::milliseconds(median_ms);
-
-					// Re-evaluate the current frame against the calibrated anchor.
-					expected_arrival = _anchor_arrival + std::chrono::microseconds(pts_diff_us);
-					lateness_ms		 = std::chrono::duration_cast<std::chrono::milliseconds>(now - expected_arrival).count();
-					target			 = expected_arrival + std::chrono::milliseconds(effective_delay_ms);
-					delta_ms		 = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+					_last_drift_warn		  = now;
+					warn_drift				  = true;
+					warn_drift_was_calibrated = _anchor_calibrated;
+					warn_drift_lateness		  = lateness_ms;
+					warn_drift_delta		  = delta_ms;
+					warn_drift_delay		  = effective_delay_ms;
+					warn_drift_track		  = packet->GetTrackId();
 				}
 
-				_anchor_calibrated		   = true;
-				calibrated				   = true;
-				calib_shift_ms			   = median_ms;
-				calib_sample_count		   = _calibration_samples_ms.size();
-				calib_track_id			   = packet->GetTrackId();
+				_anchor_dts_us		  = dts_us;
+				_anchor_arrival		  = now;
+				expected_arrival	  = now;
+				delta_ms			  = effective_delay_ms;
+				lateness_ms			  = 0;
+				_anchor_calibrated	  = false;
 				_calibration_samples_ms.clear();
+				_calibration_attempts = 0;
 			}
-		}
+			else if (!_anchor_calibrated)
+			{
+				_calibration_attempts++;
 
-		if (_adaptive_controller)
-		{
-			_adaptive_controller->RecordSample(packet->GetTrackId(), lateness_ms);
-		}
+				// Outlier guard: drop positive spikes above the smoothing ceiling
+				// so they don't pull the median. Negatives stay (they're part of
+				// the burst pattern; runaways trigger drift reset above).
+				int64_t calib_outlier_max = _adaptive_controller
+												? static_cast<int64_t>(_adaptive_controller->GetMaxDelayMs())
+												: static_cast<int64_t>(_fallback_delay_ms);
+				if (lateness_ms <= calib_outlier_max)
+				{
+					_calibration_samples_ms.push_back(lateness_ms);
+				}
 
-		after_ms = (delta_ms < 0) ? 0 : static_cast<int>(delta_ms);
+				// Calibrate when enough valid samples, or when timeout fires
+				// (force-completes calibration so we don't spin forever on
+				// pervasively over-ceiling jitter).
+				bool enough	 = _calibration_samples_ms.size() >= kCalibrationFrames;
+				bool timeout = _calibration_attempts >= kCalibrationMaxAttempts;
+				if (enough || timeout)
+				{
+					int64_t median_ms = 0;
+					if (!_calibration_samples_ms.empty())
+					{
+						auto mid = _calibration_samples_ms.begin() + _calibration_samples_ms.size() / 2;
+						std::nth_element(_calibration_samples_ms.begin(), mid, _calibration_samples_ms.end());
+						median_ms = *mid;
+
+						_anchor_arrival += std::chrono::milliseconds(median_ms);
+
+						// Re-evaluate the current frame against the calibrated anchor.
+						expected_arrival = _anchor_arrival + std::chrono::microseconds(dts_diff_us);
+						lateness_ms		 = std::chrono::duration_cast<std::chrono::milliseconds>(now - expected_arrival).count();
+						target			 = expected_arrival + std::chrono::milliseconds(effective_delay_ms);
+						delta_ms		 = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+					}
+
+					_anchor_calibrated = true;
+					calibrated		   = true;
+					calib_shift_ms	   = median_ms;
+					calib_sample_count = _calibration_samples_ms.size();
+					calib_track_id	   = packet->GetTrackId();
+					_calibration_samples_ms.clear();
+				}
+			}
+
+			if (_adaptive_controller)
+			{
+				_adaptive_controller->RecordSample(packet->GetTrackId(), lateness_ms);
+				const uint32_t updated_delay_ms = GetCurrentDelayMs();
+				if (updated_delay_ms != effective_delay_ms)
+				{
+					effective_delay_ms = updated_delay_ms;
+					target			   = expected_arrival + std::chrono::milliseconds(effective_delay_ms);
+					delta_ms		   = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+				}
+			}
+
+			// Release at the DTS target, but never later than arrival + delay.
+			// A late frame is held only for what is left of its delay, so source
+			// arrival jitter up to the delay is absorbed instead of passed on.
+			// The cap keeps the hold from growing: uncapped DTS-target pacing
+			// scheduled after_ms = delay + N*frame_period during catch-up bursts,
+			// which Chrome reports as freezeEvents with packetsLost=0.
+			hold_ms = std::clamp<int64_t>(delta_ms, 0, static_cast<int64_t>(effective_delay_ms));
+		}
+	}
+
+	if (warn_backward)
+	{
+		logtw("[%s] Backward DTS discontinuity on track %u (dts_step=%lldms, current delay=%ums, calibrated=%s) — resetting anchor",
+			  _stream_id.CStr(),
+			  warn_drift_track,
+			  static_cast<long long>(warn_drift_lateness),
+			  warn_drift_delay,
+			  warn_drift_was_calibrated ? "true" : "false");
 	}
 
 	if (warn_drift)
@@ -198,7 +288,7 @@ void FramePacer::Push(const std::shared_ptr<MediaPacket> &packet,
 		// Post-calibration drift is a genuine anomaly (warning).
 		if (warn_drift_was_calibrated)
 		{
-			logtw("[%s] Anchor drift reset on track %u (lateness=%lldms, computed delta=%lldms, current delay=%ums) — PTS clock may be running faster than wall clock or catch-up burst pushed",
+			logtw("[%s] Anchor drift reset on track %u (lateness=%lldms, computed delta=%lldms, current delay=%ums) — DTS clock may be running faster than wall clock or catch-up burst pushed",
 				  _stream_id.CStr(),
 				  warn_drift_track,
 				  static_cast<long long>(warn_drift_lateness),
@@ -235,14 +325,69 @@ void FramePacer::Push(const std::shared_ptr<MediaPacket> &packet,
 		}
 	}
 
+	const auto deadline = arrival_time + std::chrono::milliseconds(hold_ms);
+
+	// Store each frame with its absolute target deadline in FIFO decode order.
+	// If a shrinking adaptive delay or anchor reset gives this frame an earlier
+	// deadline than already-pending frames, pull those earlier deadlines forward
+	// so decode order is preserved without letting this frame inherit an older,
+	// longer timer.
+	{
+		ov::LockGuard<ov::Mutex> lock(_pending->mutex);
+		for (auto it = _pending->entries.rbegin(); it != _pending->entries.rend(); ++it)
+		{
+			if (it->deadline <= deadline)
+			{
+				break;
+			}
+			it->deadline = deadline;
+		}
+		_pending->entries.push_back(PendingEntry{packet, deadline});
+	}
+
 	// Capture by value so the lambda is independent of FramePacer lifetime.
 	auto dispatcher_copy = _dispatcher;
-	auto packet_copy	 = packet;
+	auto pending		 = _pending;
+
+	// Compute DelayQueue wait relative to wall-clock submission time so delayed
+	// submission (arrival_time in the past) does not double-delay the frame.
+	const auto submit_now	= std::chrono::steady_clock::now();
+	const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - submit_now).count();
+	const int after_ms		= (remaining_us > 0) ? static_cast<int>((remaining_us + 999) / 1000) : 0;
+
+	// after_ms > AdaptiveDelay means the DTS-ahead cap failed to apply; log it.
+	// Deep pending is normal during AdaptiveDelay hold (up to Max) — not a warn.
+	if (after_ms > static_cast<int>(effective_delay_ms) && effective_delay_ms > 0)
+	{
+		size_t pending_n = 0;
+		{
+			ov::LockGuard<ov::Mutex> lock(_pending->mutex);
+			pending_n = _pending->entries.size();
+		}
+		logtw("[%s] Pace schedule track=%u after_ms=%d delay=%u pending=%zu key=%s",
+			  _stream_id.CStr(), packet->GetTrackId(), after_ms, effective_delay_ms, pending_n,
+			  packet->IsKeyFrame() ? "true" : "false");
+	}
+
 	_scheduler->Push(
-		[dispatcher_copy, packet_copy](void *) -> ov::DelayQueueAction {
+		[dispatcher_copy, pending](void *) -> ov::DelayQueueAction {
+			std::vector<std::shared_ptr<MediaPacket>> due;
+			const auto dispatch_now = std::chrono::steady_clock::now();
+			{
+				ov::LockGuard<ov::Mutex> lock(pending->mutex);
+				while (!pending->entries.empty() && pending->entries.front().deadline <= dispatch_now)
+				{
+					due.push_back(std::move(pending->entries.front().packet));
+					pending->entries.pop_front();
+				}
+			}
+
 			if (dispatcher_copy)
 			{
-				dispatcher_copy(packet_copy);
+				for (const auto &pkt : due)
+				{
+					dispatcher_copy(pkt);
+				}
 			}
 			return ov::DelayQueueAction::Stop;
 		},

@@ -10,26 +10,31 @@
 #include <base/ovlibrary/ovlibrary.h>
 
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <vector>
 
 #include "adaptive_delay_controller.h"
 
-// Per-track PTS-anchored sender-side frame pacer.
+// Per-track sender-side frame pacer (WebRTC JitterBuffer path).
 //
-// Schedules each frame's dispatch on a shared ov::DelayQueue (one worker
-// thread shared across all tracks of a stream). Frames may arrive in bursts
-// due to encoder delays, network conditions, or sender-side pacing; without
-// smoothing, WebRTC players render them at the burst rate, causing uneven
-// playback. This pacer dispatches each frame at its PTS-derived expected
-// time instead:
-//   target = anchor_arrival + (frame.pts - anchor.pts) + delay
-// The first frame after a long idle (or the first ever) establishes a fresh
-// anchor.
+// Schedules each frame's dispatch on a shared ov::DelayQueue. Frames may
+// arrive in bursts; without smoothing, players render at the burst rate.
+// Release is at the DTS target (anchor + DTS + AdaptiveDelay), capped at a
+// hold of the current AdaptiveDelay from wall-clock arrival:
+//   after_ms = clamp(target - arrival, 0, delay)
+// so a late frame waits only for the rest of its delay and source arrival
+// jitter up to the delay does not reach the viewer. The cap matters: uncapped
+// DTS-ahead scheduling (after_ms = delay + N*frame_period during catch-up)
+// produced Chrome freezeEvents with packetsLost=0 under 4K+ULPFEC.
+//
+// Frames always leave in push (decode) order via the pending queue, even if
+// millisecond rounding would otherwise reorder targets. DTS (not PTS) is used
+// for lateness so B-frame content stays decode-ordered.
 //
 // When attached to a shared AdaptiveDelayController, the delay is queried per
-// frame and reflects the current adaptive estimate (Min == Max pins it fixed).
+// frame (Min == Max pins a fixed hold — preferred for concurrent 4K WebRTC).
 class FramePacer
 {
 public:
@@ -45,6 +50,9 @@ public:
 	// pacer queries it for the current delay (instead of the fallback fixed
 	// value) and reports observed lateness back to it.
 	void SetAdaptiveController(std::shared_ptr<AdaptiveDelayController> controller);
+
+	// Current effective smoothing delay (ms) used by this pacer.
+	uint32_t GetCurrentDelayMs() const;
 
 	// Schedule the frame for delayed dispatch.
 	//
@@ -67,9 +75,24 @@ private:
 	std::shared_ptr<ov::DelayQueue> _scheduler;
 	DispatchFn _dispatcher;
 
+	// Frames waiting for dispatch, in push order with absolute target deadlines.
+	// Shared with the scheduled tasks so they stay valid if the FramePacer is destroyed first.
+	struct PendingEntry
+	{
+		std::shared_ptr<MediaPacket> packet;
+		std::chrono::steady_clock::time_point deadline;
+	};
+	struct PendingQueue
+	{
+		ov::Mutex mutex;
+		std::deque<PendingEntry> entries OV_GUARDED_BY(mutex);
+	};
+	std::shared_ptr<PendingQueue> _pending = std::make_shared<PendingQueue>();
+
 	ov::Mutex _mu;
 	bool _anchor_set OV_GUARDED_BY(_mu) = false;
-	int64_t _anchor_pts_us OV_GUARDED_BY(_mu) = 0;
+	int64_t _anchor_dts_us OV_GUARDED_BY(_mu) = 0;
+	int64_t _last_dts_us OV_GUARDED_BY(_mu) = 0;
 	std::chrono::steady_clock::time_point _anchor_arrival OV_GUARDED_BY(_mu);
 	std::chrono::steady_clock::time_point _last_push OV_GUARDED_BY(_mu);
 	std::chrono::steady_clock::time_point _last_drift_warn OV_GUARDED_BY(_mu);

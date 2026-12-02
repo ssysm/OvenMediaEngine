@@ -10,12 +10,14 @@
 #include <chrono>
 #include <deque>
 
-// Stream-scoped adaptive smoothing-delay controller.
+// Pace-group adaptive smoothing-delay controller.
 //
-// Each FramePacer records its observed lateness (arrival vs. PTS-anchored
-// expected time) into this shared controller. The controller maintains a
-// rolling window of samples across all tracks and exposes a single current
-// delay so that all tracks of a stream stay in lock-step (preserves A/V sync).
+// Each FramePacer in a pace group records its observed lateness (arrival vs.
+// DTS-anchored expected time) into this controller. The controller maintains a
+// rolling window of samples across tracks in the group and exposes a single
+// current delay so those tracks stay in lock-step (preserves A/V sync within
+// the group). Separate video rungs use separate controllers so a late ladder
+// track cannot inflate bypass hold time.
 //
 // The current delay tracks a target percentile of recent lateness plus a small
 // margin: the Pacer absorbs everything up to that percentile, and the
@@ -33,7 +35,7 @@ public:
 	void RecordSample(uint32_t track_id, int64_t lateness_ms);
 
 	// Current smoothing delay to apply (ms). Cheap to call per-frame.
-	int GetCurrentDelayMs();
+	int GetCurrentDelayMs() const;
 
 	// Configured ceiling. Used by callers to treat frames above this as
 	// outliers (e.g., to exclude them from anchor calibration).
@@ -53,7 +55,7 @@ private:
 	int _min_delay_ms;
 	int _max_delay_ms;
 
-	ov::Mutex _mu;
+	mutable ov::Mutex _mu;
 	std::deque<Sample> _samples OV_GUARDED_BY(_mu);
 	int _current_delay_ms OV_GUARDED_BY(_mu);
 	std::chrono::steady_clock::time_point _last_recompute OV_GUARDED_BY(_mu);

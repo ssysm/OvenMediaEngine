@@ -3,6 +3,8 @@
 #include "publisher_private.h"
 #include <base/event/command/commands.h>
 
+#include <limits>
+
 namespace pub
 {
 	StreamWorker::StreamWorker(const std::shared_ptr<Stream> &parent_stream)
@@ -150,6 +152,16 @@ namespace pub
 		return it->second;
 	}
 
+	bool StreamWorker::HasSessions() const
+	{
+		return _session_count.load() > 0;
+	}
+
+	size_t StreamWorker::GetSessionCount() const
+	{
+		return _session_count.load();
+	}
+
 	void StreamWorker::SendPacket(const std::any &packet)
 	{
 		// No session to deliver to, so the thread is not woken
@@ -158,7 +170,19 @@ namespace pub
 			return;
 		}
 
-		_packet_queue.Enqueue(packet);
+		_packet_queue.Enqueue(WorkerPacket{packet, 0});
+		_queue_event.Notify();
+	}
+
+	void StreamWorker::SendPacketToSession(session_id_t session_id, const std::any &packet)
+	{
+		// No session to deliver to, so the thread is not woken
+		if (_session_count.load() == 0)
+		{
+			return;
+		}
+
+		_packet_queue.Enqueue(WorkerPacket{packet, session_id});
 		_queue_event.Notify();
 	}
 
@@ -169,7 +193,7 @@ namespace pub
 		_queue_event.Notify();
 	}
 
-	std::optional<std::any> StreamWorker::PopStreamPacket()
+	std::optional<StreamWorker::WorkerPacket> StreamWorker::PopStreamPacket()
 	{
 		if (_packet_queue.IsEmpty())
 		{
@@ -213,12 +237,22 @@ namespace pub
 
 			auto packet = PopStreamPacket();
 			if (packet.has_value())
-			{		
+			{
 				session_lock.lock();
-				for (auto const &x : _sessions)
+				if (packet->session_id != 0)
 				{
-					auto session = x.second;
-					session->SendOutgoingData(packet.value());
+					auto it = _sessions.find(packet->session_id);
+					if (it != _sessions.end())
+					{
+						it->second->SendOutgoingData(packet->packet);
+					}
+				}
+				else
+				{
+					for (auto const &x : _sessions)
+					{
+						x.second->SendOutgoingData(packet->packet);
+					}
 				}
 				session_lock.unlock();
 			}
@@ -379,6 +413,10 @@ namespace pub
 				workers.swap(_stream_workers);
 				sessions.swap(_sessions);
 				_session_count.store(0);
+				{
+					std::lock_guard<std::mutex> index_lock(_session_worker_index_mutex);
+					_session_worker_index.clear();
+				}
 			}
 
 			StopWorkersAndSessions(workers, sessions);
@@ -451,6 +489,10 @@ namespace pub
 			workers.swap(_stream_workers);
 			sessions.swap(_sessions);
 			_session_count.store(0);
+			{
+				std::lock_guard<std::mutex> index_lock(_session_worker_index_mutex);
+				_session_worker_index.clear();
+			}
 		}
 
 		OnStopping(sessions);
@@ -560,19 +602,61 @@ namespace pub
 
 	std::shared_ptr<StreamWorker> Stream::GetWorkerBySessionID(session_id_t session_id)
 	{
-		if(_worker_count == 0)
+		if (_worker_count == 0)
 		{
 			return nullptr;
 		}
 
-		size_t worker_id = session_id % _worker_count;
-		if(worker_id >= _stream_workers.size())
+		uint32_t worker_id;
 		{
-			logtw("Invalid worker id : %zu", worker_id);
+			std::lock_guard<std::mutex> index_lock(_session_worker_index_mutex);
+			auto it = _session_worker_index.find(session_id);
+			if (it == _session_worker_index.end())
+			{
+				return nullptr;
+			}
+			worker_id = it->second;
+		}
+
+		if (worker_id >= _stream_workers.size())
+		{
+			logtw("Invalid worker id : %u", worker_id);
 			return nullptr;
 		}
 
 		return _stream_workers[worker_id];
+	}
+
+	uint32_t Stream::AssignWorkerIndexForSession(session_id_t session_id)
+	{
+		std::lock_guard<std::mutex> index_lock(_session_worker_index_mutex);
+
+		auto existing = _session_worker_index.find(session_id);
+		if (existing != _session_worker_index.end())
+		{
+			return existing->second;
+		}
+
+		uint32_t best_index = 0;
+		size_t best_count	= std::numeric_limits<size_t>::max();
+		for (uint32_t i = 0; i < _stream_workers.size(); i++)
+		{
+			const auto count = _stream_workers[i]->GetSessionCount();
+			if (count < best_count)
+			{
+				best_count = count;
+				best_index = i;
+			}
+		}
+
+		_session_worker_index[session_id] = best_index;
+		return best_index;
+	}
+
+	void Stream::ReleaseWorkerIndexForSession(session_id_t session_id)
+	{
+		std::lock_guard<std::mutex> index_lock(_session_worker_index_mutex);
+		_session_worker_index.erase(session_id);
 	}
 
 	bool Stream::AddSession(std::shared_ptr<Session> session)
@@ -593,12 +677,17 @@ namespace pub
 		// The worker is found first, so a session that is refused is never left in `_sessions`
 		if (_worker_count > 0)
 		{
+			const auto worker_index = AssignWorkerIndexForSession(session->GetId());
 			worker = GetWorkerBySessionID(session->GetId());
 			if (worker == nullptr)
 			{
 				logte("Cannot find worker for session : %u", session->GetId());
+				ReleaseWorkerIndexForSession(session->GetId());
 				return false;
 			}
+
+			logtd("Session (%u) assigned to stream worker %u (%zu sessions on worker)",
+				  session->GetId(), worker_index, worker->GetSessionCount());
 		}
 
 		if (_sessions.count(session->GetId()) > 0)
@@ -640,6 +729,7 @@ namespace pub
 			}
 
 			worker = GetWorkerBySessionID(id);
+			ReleaseWorkerIndexForSession(id);
 		}
 
 		if (worker == nullptr)
@@ -668,7 +758,7 @@ namespace pub
 		return _sessions;
 	}
 
-	uint32_t Stream::GetSessionCount()
+	uint32_t Stream::GetSessionCount() const
 	{
 		return _session_count.load();
 	}
@@ -698,6 +788,43 @@ namespace pub
 			}
 		}
 	
+		return true;
+	}
+
+	bool Stream::DeliverPacketToSessions(const std::any &packet, const std::vector<session_id_t> &session_ids)
+	{
+		if (session_ids.empty() || _session_count.load() == 0)
+		{
+			return true;
+		}
+
+		if (_worker_count > 0)
+		{
+			std::shared_lock<std::shared_mutex> worker_lock(_stream_worker_lock);
+			for (const auto session_id : session_ids)
+			{
+				auto worker = GetWorkerBySessionID(session_id);
+				if (worker == nullptr)
+				{
+					continue;
+				}
+				worker->SendPacketToSession(session_id, packet);
+			}
+		}
+		else
+		{
+			std::shared_lock<std::shared_mutex> session_lock(_session_map_mutex);
+			for (const auto session_id : session_ids)
+			{
+				auto it = _sessions.find(session_id);
+				if (it == _sessions.end())
+				{
+					continue;
+				}
+				it->second->SendOutgoingData(packet);
+			}
+		}
+
 		return true;
 	}
 

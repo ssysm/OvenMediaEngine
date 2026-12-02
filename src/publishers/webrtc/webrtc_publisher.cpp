@@ -196,9 +196,11 @@ bool WebRtcPublisher::DisconnectSessionInternal(const std::shared_ptr<RtcSession
 {
 	auto stream = std::dynamic_pointer_cast<RtcStream>(session->GetStream());
 
-	stream->RemoveSession(session->GetId());
-
-	MonitorInstance->OnSessionDisconnected(*stream, PublisherType::Webrtc);
+	// Only the call that removed the session uncounts it: a session can be disconnected more than once
+	if (stream->RemoveSession(session->GetId()))
+	{
+		MonitorInstance->OnSessionDisconnected(*stream, PublisherType::Webrtc);
+	}
 
 	session->Stop();
 
@@ -561,7 +563,11 @@ bool WebRtcPublisher::OnAddRemoteDescription(const std::shared_ptr<http::svr::ws
 	}
 
 	auto ice_session_id = _ice_port->IssueUniqueSessionId();
-	auto session		= RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, final_file_name, offer_sdp, answer_sdp, _ice_port, ice_session_id, ws_session);
+	// ?rendition=Name is applied inside RtcSession::Start before the first
+	// PublishTrackDemand, so the session never briefly demands the playlist's
+	// first (often Bypass) rung.
+	auto initial_rendition = final_url->GetQueryValue("rendition");
+	auto session		   = RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, final_file_name, offer_sdp, answer_sdp, _ice_port, ice_session_id, ws_session, initial_rendition);
 	if (session != nullptr)
 	{
 		session->SetRequestedUrl(requested_url);
@@ -1054,9 +1060,13 @@ WhepObserver::Answer WebRtcPublisher::OnWhepOffer(const std::shared_ptr<const ht
 		return {negotiation.status_code, negotiation.error_message};
 	}
 
-	auto ice_session_id = _ice_port->IssueUniqueSessionId();
-	auto session		= RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, final_file_name,
-											 negotiation.local_sdp, negotiation.peer_sdp, _ice_port, ice_session_id, nullptr);
+	auto ice_session_id	   = _ice_port->IssueUniqueSessionId();
+	auto initial_rendition = final_url->GetQueryValue("rendition");
+	// Pass rewrite_rule into Create() so it is installed before RtcSession::Start()
+	// publishes track demand and starts the dedicated send thread.
+	auto session		   = RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, final_file_name,
+												negotiation.local_sdp, negotiation.peer_sdp, _ice_port, ice_session_id, nullptr,
+												initial_rendition, negotiation.rewrite_rule);
 	if (session == nullptr)
 	{
 		logte("WHEP: Cannot create session for (%s/%s/%s)", final_vhost_app_name.CStr(), final_stream_name.CStr(), final_file_name.CStr());
@@ -1073,7 +1083,6 @@ WhepObserver::Answer WebRtcPublisher::OnWhepOffer(const std::shared_ptr<const ht
 
 	session->SetRequestedUrl(requested_url);
 	session->SetFinalUrl(final_url);
-	session->SetRtpRewriteRule(negotiation.rewrite_rule);
 	session->SetWhepSessionId(whep_session_id);
 
 	{

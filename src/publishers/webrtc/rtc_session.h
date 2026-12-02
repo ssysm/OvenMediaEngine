@@ -11,9 +11,16 @@
 #include <monitoring/monitoring.h>
 #include <monitoring/openmetrics/frame_latency.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 #include "base/info/media_track.h"
+#include "base/ovlibrary/queue.h"
 #include "base/publisher/session.h"
 #include "modules/dtls_srtp/dtls_transport.h"
 #include "modules/ice/ice_port.h"
@@ -42,6 +49,7 @@ class RtcSession : public pub::Session, public RtpRtcpInterface, public ov::Node
 {
 	// Unit-test access (see rtc_session_test.cpp)
 	friend class RtcSessionNackTest;
+	friend class RtcSessionTest;
 
 public:
 	static std::shared_ptr<RtcSession> Create(const std::shared_ptr<WebRtcPublisher> &publisher,
@@ -52,7 +60,9 @@ public:
 											  const std::shared_ptr<const SessionDescription> &peer_sdp,
 											  const std::shared_ptr<IcePort> &ice_port,
 											  session_id_t ice_session_id,
-											  const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session);
+											  const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+											  const ov::String &initial_rendition = "",
+											  const std::shared_ptr<const RtcRtpRewriteRule> &rtp_rewrite_rule = nullptr);
 
 	RtcSession(const info::Session &session_info,
 			   const std::shared_ptr<WebRtcPublisher> &publisher,
@@ -63,7 +73,9 @@ public:
 			   const std::shared_ptr<const SessionDescription> &peer_sdp,
 			   const std::shared_ptr<IcePort> &ice_port,
 			   session_id_t ice_session_id,
-			   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session);
+			   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+			   const ov::String &initial_rendition = "",
+			   const std::shared_ptr<const RtcRtpRewriteRule> &rtp_rewrite_rule = nullptr);
 	~RtcSession() override;
 
 	bool Start() override;
@@ -106,6 +118,11 @@ public:
 	session_id_t GetIceSessionId() const
 	{
 		return _ice_session_id;
+	}
+
+	bool IsRedEnabled() const
+	{
+		return _red_enabled;
 	}
 
 	// WHEP (ssysm fork): a session negotiated over WHEP has no signalling WebSocket, and the player
@@ -180,6 +197,12 @@ private:
 	bool ProcessRemb(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	// For an audio packet, audio_slot_index receives the slot (m=audio section) that carries it
 	bool IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_packet, size_t &audio_slot_index);
+	void ProcessOutgoingRtp(const std::shared_ptr<RtpPacket> &session_packet);
+	void StartSendThread();
+	void StopSendThread();
+	void SendThreadProc();
+	size_t GetSendQueueSize() const;
+	void FinishKeyframeDrain(const char *reason);
 
 	uint8_t GetOriginPayloadTypeFromRedRtpPacket(const std::shared_ptr<const RedRtpPacket> &red_rtp_packet);
 
@@ -230,26 +253,70 @@ private:
 
 	std::shared_mutex _start_stop_lock;
 
+	// Per-session send thread: pace/StreamWorker only enqueue; SRTP/ICE runs here
+	// so 4K+ULPFEC cannot stall other rungs or the packetize DelayQueue.
+	// Soft bound only: sequence numbers are assigned at send time, so dropping
+	// here is invisible as packetsLost and manifests as freezes. Prefer growth
+	// + EAGAIN backpressure; drop only under extreme backlog (~2s at 4K).
+	static constexpr size_t kHardDropQueuePackets = 24000;
+	mutable std::mutex _send_queue_mutex;
+	std::condition_variable _send_queue_cv;
+	std::deque<std::shared_ptr<RtpPacket>> _send_queue;
+	bool _send_queue_open = false;
+
+	std::mutex _send_thread_mutex;
+	std::thread _send_thread;
+	std::atomic<uint64_t> _send_queue_drops{0};
+	std::atomic<uint64_t> _send_enqueued{0};
+	std::atomic<uint64_t> _send_processed{0};
+
+	// Keyframe send-drain instrumentation (seq assigned here → HOL freezes).
+	bool _kf_drain_active		= false;
+	bool _kf_drain_seen_marker	= false;
+	uint32_t _kf_drain_timestamp = 0;
+	std::chrono::steady_clock::time_point _kf_drain_start{};
+	uint32_t _kf_drain_packets	   = 0;
+	uint32_t _kf_drain_fec_packets = 0;
+	uint64_t _kf_drain_bytes	   = 0;
+	uint64_t _kf_drain_copy_ns	   = 0;
+	uint64_t _kf_drain_send_ns	   = 0;
+	size_t _kf_drain_q_start	   = 0;
+	int64_t _kf_drain_max_age_ms   = 0;
+	uint32_t _kf_drain_stalls	   = 0;
+	std::chrono::steady_clock::time_point _kf_drain_warned_at{};
+
+	// Video send-gap detector: pacer/packetize stalls show as packetsLost=0 freezes.
+	bool _have_sent_video = false;
+	std::chrono::steady_clock::time_point _last_video_sent{};
+	std::chrono::steady_clock::time_point _last_send_gap_warn{};
+
 	ov::String _file_name;
+	ov::String _initial_rendition;
 	std::shared_ptr<const RtcPlaylist> _playlist;
 
+	std::atomic<bool> _has_sent_video_packet{false};
 	uint16_t _video_rtp_sequence_number = 0;
 	uint16_t _wide_sequence_number = 0;
 
 	///////////////////////////////////////////////
 	// For ABR
-	void ChangeRendition();
+	void ChangeRendition(const std::shared_ptr<const RtcRendition> &expected_next);
 	std::shared_ptr<const RtcRendition> GetCurrentRendition() const;
 	std::shared_ptr<const RtcRendition> GetNextRendition() const;
 	void SetNextRendition(const std::shared_ptr<const RtcRendition> &rendition);
 	bool IsNextRenditionAvailable() const;
+	bool HasActiveAudioTrack(const std::shared_ptr<const RtcRendition> &rendition) const;
+	// Tell RtcStream which tracks this session needs (current + pending next).
+	void PublishTrackDemand();
+	void PublishTrackDemandUnlocked();
 
 	std::shared_ptr<const RtcRendition> _current_rendition = nullptr;
 	std::shared_ptr<const RtcRendition> _next_rendition = nullptr;
+	bool _demand_closed = false;
 	mutable std::shared_mutex _change_rendition_lock;
 
 	// Auto switch rendition
-	bool _auto_abr = true;
+	std::atomic<bool> _auto_abr{true};
 	std::shared_ptr<RtcBandwidthEstimator> _bandwidth_estimator;
 	
 	///////////////////////////////

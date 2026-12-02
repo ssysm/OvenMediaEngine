@@ -8,6 +8,7 @@
 //==============================================================================
 #include "rtc_stream.h"
 
+#include <optional>
 #include <set>
 
 #include <base/info/media_extradata.h>
@@ -24,11 +25,30 @@
 
 using namespace cmn;
 
-// Internal jitter-buffer bounds. The user-facing config is just
-// <JitterBuffer>true</JitterBuffer>; the operating point inside these bounds
-// is derived from observed jitter (see AdaptiveDelayController).
-static constexpr int kPacerMinMs = 20;
-static constexpr int kPacerMaxMs = 500;
+// <JitterBuffer>true</JitterBuffer> (see docs/streaming/webrtc-publishing.md)
+// enables a sender-side smoothing hold so bursty ingress is released evenly,
+// within <JitterBufferDelay> (default 20:500 ms, as upstream). Packetize runs
+// on per-rung PaceGroup workers regardless of this flag when workers are enabled.
+
+namespace
+{
+	// Per-thread OpenMetrics latency stamps carried from PacketizeVideoFrame / PacketizeAudioFrame
+	// into the synchronous OnRtpPacketized callback. Thread-local so concurrent PaceGroup
+	// packetize threads never race on a stream-wide member.
+	thread_local FrameLatencyStamps s_current_packetize_latency_stamps;
+
+	struct ScopedPacketizeLatencyStamps
+	{
+		explicit ScopedPacketizeLatencyStamps(const FrameLatencyStamps &stamps)
+		{
+			s_current_packetize_latency_stamps = stamps;
+		}
+		~ScopedPacketizeLatencyStamps()
+		{
+			s_current_packetize_latency_stamps = FrameLatencyStamps{};
+		}
+	};
+}  // namespace
 
 /***************************
  SDP Sample
@@ -129,6 +149,8 @@ bool RtcStream::Start()
 		return false;
 	}
 
+	_stopping.store(false, std::memory_order_release);
+
 	if (!CreateStreamWorker(_worker_count))
 	{
 		return false;
@@ -143,17 +165,15 @@ bool RtcStream::Start()
 	_playout_delay_min = playoutDelay.GetMin();
 	_playout_delay_max = playoutDelay.GetMax();
 
-	_pacer_enabled = webrtc_config.IsJitterBufferEnabled();
-
-	if (_pacer_enabled)
-	{
-		_pacer_scheduler = std::make_shared<ov::DelayQueue>("FramePacer");
-		_pacer_scheduler->Start();
-
-		_adaptive_delay_controller = std::make_shared<AdaptiveDelayController>(
-			ov::String::FormatString("%s/%s", GetApplication()->GetVHostAppName().CStr(), GetName().CStr()),
-			kPacerMinMs, kPacerMaxMs);
-	}
+	// JitterBuffer = AdaptiveDelay hold. Packetize is offloaded onto per-rung
+	// PaceGroup DelayQueue + packetize worker threads whenever workers or
+	// JitterBuffer are enabled, so a demanded 4K passthrough is not serialized
+	// with concurrent transcoded rungs on the media thread.
+	// (worker_count == 0 with JitterBuffer == false stays synchronous for unit tests.)
+	_jitter_buffer_enabled = webrtc_config.IsJitterBufferEnabled();
+	_jitter_buffer_min_ms  = webrtc_config.GetJitterBufferDelay().GetMin();
+	_jitter_buffer_max_ms  = webrtc_config.GetJitterBufferDelay().GetMax();
+	_pacer_enabled		   = (_jitter_buffer_enabled || _worker_count > 0);
 
 	if (webrtc_config.GetBandwidthEstimationType() == RtcBWEType::TransportCc)
 	{
@@ -181,6 +201,10 @@ bool RtcStream::Start()
 
 	std::shared_ptr<const MediaTrack> _first_video_track = nullptr;
 	std::shared_ptr<const MediaTrack> _first_audio_track = nullptr;
+
+	std::vector<uint32_t> video_track_ids;
+	std::vector<uint32_t> audio_track_ids;
+	std::vector<std::shared_ptr<const MediaTrack>> paced_tracks;
 
 	// Create Packetizer
 	for (auto &[track_id, track] : GetTracks())
@@ -213,35 +237,14 @@ bool RtcStream::Start()
 			AddRtpHistory(track);
 		}
 
-		if (_pacer_enabled && _pacer_scheduler && _adaptive_delay_controller)
+		paced_tracks.push_back(track);
+		if (track->GetMediaType() == cmn::MediaType::Video)
 		{
-			auto pacer = std::make_shared<FramePacer>(
-				ov::String::FormatString("%s/%s", GetApplication()->GetVHostAppName().CStr(), GetName().CStr()),
-				track->GetTimeBase().GetNum(),
-				track->GetTimeBase().GetDen(),
-				kPacerMinMs);
-
-			std::weak_ptr<pub::Stream> stream_weak = pub::Stream::GetSharedPtrAs<pub::Stream>();
-			bool is_video						   = (track->GetMediaType() == cmn::MediaType::Video);
-
-			pacer->Init(_pacer_scheduler,
-						[stream_weak, is_video](const std::shared_ptr<MediaPacket> &pkt) {
-							auto stream = stream_weak.lock();
-							if (!stream)
-								return;
-							auto rtc_stream = std::dynamic_pointer_cast<RtcStream>(stream);
-							if (!rtc_stream)
-								return;
-							if (is_video)
-								rtc_stream->PacketizeVideoFrame(pkt);
-							else
-								rtc_stream->PacketizeAudioFrame(pkt);
-						});
-
-			pacer->SetAdaptiveController(_adaptive_delay_controller);
-
-			std::lock_guard<std::shared_mutex> lock(_pacers_lock);
-			_pacers[track->GetId()] = pacer;
+			video_track_ids.push_back(track->GetId());
+		}
+		else
+		{
+			audio_track_ids.push_back(track->GetId());
 		}
 	}
 
@@ -282,12 +285,185 @@ bool RtcStream::Start()
 		}
 	}
 
-	logti("WebRTC Stream has been created : %s/%u\nRtx(%s) Ulpfec(%s) PlayoutDelay(%s min:%d max:%d) JitterBuffer(%s)",
+	if (_pacer_enabled && paced_tracks.empty() == false)
+	{
+		std::vector<std::pair<std::optional<uint32_t>, std::optional<uint32_t>>> rendition_pairs;
+		for (const auto &[playlist_name, playlist] : GetPlaylists())
+		{
+			if (playlist == nullptr)
+			{
+				continue;
+			}
+			for (const auto &rendition : playlist->GetRenditionList())
+			{
+				auto video_index_hint = rendition->GetVideoIndexHint();
+				if (video_index_hint < 0)
+				{
+					video_index_hint = 0;
+				}
+				auto audio_index_hint = rendition->GetAudioIndexHint();
+				if (audio_index_hint < 0)
+				{
+					audio_index_hint = 0;
+				}
+
+				bool video_id_unconfirmed = false;
+				bool audio_id_unconfirmed = false;
+				auto video_track		  = GetRenditionTrack(*rendition, cmn::MediaType::Video, &video_id_unconfirmed);
+				auto audio_track		  = GetRenditionTrack(*rendition, cmn::MediaType::Audio, &audio_id_unconfirmed);
+				if (video_track == nullptr)
+				{
+					video_track = GetTrackByVariant(rendition->GetVideoVariantName(), video_index_hint);
+				}
+				if (audio_track == nullptr)
+				{
+					audio_track = GetTrackByVariant(rendition->GetAudioVariantName(), audio_index_hint);
+				}
+
+				std::optional<uint32_t> video_id;
+				if (video_track != nullptr && IsSupportedCodec(video_track->GetCodecId()))
+				{
+					video_id = video_track->GetId();
+				}
+
+				if (playlist->IsWebRtcMultiAudioTrack() && audio_track != nullptr && IsSupportedCodec(audio_track->GetCodecId()))
+				{
+					auto audio_tracks = GetMultiAudioTracks(audio_track);
+					for (const auto &multi_audio : audio_tracks)
+					{
+						if (multi_audio != nullptr && IsSupportedCodec(multi_audio->GetCodecId()))
+						{
+							rendition_pairs.emplace_back(video_id, multi_audio->GetId());
+						}
+					}
+				}
+				else
+				{
+					std::optional<uint32_t> audio_id;
+					if (audio_track != nullptr && IsSupportedCodec(audio_track->GetCodecId()))
+					{
+						audio_id = audio_track->GetId();
+					}
+					if (video_id.has_value() || audio_id.has_value())
+					{
+						rendition_pairs.emplace_back(video_id, audio_id);
+					}
+				}
+			}
+		}
+
+		auto track_to_group = BuildPaceGroupMap(video_track_ids, audio_track_ids, rendition_pairs);
+		auto stream_label	= ov::String::FormatString("%s/%s", GetApplication()->GetVHostAppName().CStr(), GetName().CStr());
+
+		std::weak_ptr<pub::Stream> stream_weak = pub::Stream::GetSharedPtrAs<pub::Stream>();
+		const uint32_t pacer_delay_ms		   = _jitter_buffer_enabled ? static_cast<uint32_t>(_jitter_buffer_min_ms) : 0;
+
+		for (const auto &track : paced_tracks)
+		{
+			auto group_it	  = track_to_group.find(track->GetId());
+			uint32_t group_id = (group_it != track_to_group.end()) ? group_it->second : track->GetId();
+
+			std::shared_ptr<PaceGroup> group;
+			auto existing = _pace_groups.find(group_id);
+			if (existing != _pace_groups.end())
+			{
+				group = existing->second;
+			}
+			else
+			{
+				group = std::make_shared<PaceGroup>();
+				// pthread name = "DQ" + this string; keep short (15 char total limit).
+				group->scheduler = std::make_shared<ov::DelayQueue>(ov::String::FormatString("FPg%u", group_id));
+				group->scheduler->Start();
+				if (_jitter_buffer_enabled)
+				{
+					group->adaptive = std::make_shared<AdaptiveDelayController>(
+						ov::String::FormatString("%s#g%u", stream_label.CStr(), group_id),
+						_jitter_buffer_min_ms, _jitter_buffer_max_ms);
+				}
+				// Packetize off the DelayQueue thread: RED/ULPFEC on 4K keyframes
+				// otherwise HOL-stalls every subsequently-due frame in the group.
+				group->packetize_queue.SetAlias(ov::String::FormatString("RtcPkz-%u", group_id).CStr());
+				group->packetize_running.store(true, std::memory_order_release);
+				std::weak_ptr<PaceGroup> group_weak = group;
+				group->packetize_thread = std::thread([stream_weak, group_weak, group_id]() {
+					ov::logger::ThreadHelper thread_helper;
+					auto name = ov::String::FormatString("RtcPkz%u", group_id);
+					::pthread_setname_np(pthread_self(), name.CStr());
+					while (true)
+					{
+						auto group_locked = group_weak.lock();
+						if (group_locked == nullptr)
+						{
+							break;
+						}
+						auto pkt = group_locked->packetize_queue.Dequeue();
+						group_locked.reset();
+						if (pkt.has_value() == false)
+						{
+							break;
+						}
+						auto stream = stream_weak.lock();
+						if (stream == nullptr)
+						{
+							continue;
+						}
+						auto rtc_stream = std::dynamic_pointer_cast<RtcStream>(stream);
+						if (rtc_stream == nullptr)
+						{
+							continue;
+						}
+						if (pkt.value()->GetMediaType() == cmn::MediaType::Video)
+						{
+							rtc_stream->PacketizeVideoFrame(pkt.value());
+						}
+						else
+						{
+							rtc_stream->PacketizeAudioFrame(pkt.value());
+						}
+					}
+				});
+				_pace_groups[group_id] = group;
+				logti("RtcStream(%s) - Pace group %u started (DelayQueue+PacketizeWorker%s)",
+					  stream_label.CStr(), group_id,
+					  _jitter_buffer_enabled ? "+AdaptiveDelay" : ", delay=0");
+			}
+
+			auto pacer = std::make_shared<FramePacer>(
+				ov::String::FormatString("%s#t%u", stream_label.CStr(), track->GetId()),
+				track->GetTimeBase().GetNum(),
+				track->GetTimeBase().GetDen(),
+				pacer_delay_ms);
+
+			std::weak_ptr<PaceGroup> group_weak = group;
+			pacer->Init(group->scheduler,
+						[group_weak](const std::shared_ptr<MediaPacket> &pkt) {
+							auto group_locked = group_weak.lock();
+							if (group_locked == nullptr ||
+								group_locked->packetize_running.load(std::memory_order_acquire) == false)
+							{
+								return;
+							}
+							group_locked->packetize_queue.Enqueue(pkt);
+						});
+			if (group->adaptive != nullptr)
+			{
+				pacer->SetAdaptiveController(group->adaptive);
+			}
+
+			std::lock_guard<std::shared_mutex> lock(_pacers_lock);
+			_pacers[track->GetId()] = pacer;
+		}
+	}
+
+	logti("WebRTC Stream has been created : %s/%u\nRtx(%s) Ulpfec(%s) PlayoutDelay(%s min:%d max:%d) JitterBuffer(%s %d:%d ms) AsyncPacketize(%s)",
 		  GetName().CStr(), GetId(),
 		  ov::Converter::ToString(_rtx_enabled).CStr(),
 		  ov::Converter::ToString(_ulpfec_enabled).CStr(),
 		  ov::Converter::ToString(_playout_delay_enabled).CStr(),
 		  _playout_delay_min, _playout_delay_max,
+		  ov::Converter::ToString(_jitter_buffer_enabled).CStr(),
+		  _jitter_buffer_min_ms, _jitter_buffer_max_ms,
 		  ov::Converter::ToString(_pacer_enabled).CStr());
 
 	return Stream::Start();
@@ -295,17 +471,49 @@ bool RtcStream::Start()
 
 bool RtcStream::Stop()
 {
+	// Close frame admission first so incoming media frames on the paced path
+	// drop cleanly instead of falling back to inline packetization concurrently
+	// with PaceGroup worker threads or pushing timers after scheduler shutdown.
+	_stopping.store(true, std::memory_order_release);
+
 	// The pacers and the packetizers are released in every state,
-	// since the packetizers a failed `Start()` created hold this stream
-	if (_pacer_scheduler)
-	{
-		_pacer_scheduler->Stop();
-	}
+	// since the packetizers a failed `Start()` created hold this stream.
+	// Holding exclusive _pacers_lock waits for any in-flight PushToPacer() to
+	// finish before stopping/clearing schedulers.
+	std::map<uint32_t, std::shared_ptr<PaceGroup>> pace_groups_to_stop;
 	{
 		std::lock_guard<std::shared_mutex> lock(_pacers_lock);
 		_pacers.clear();
+		pace_groups_to_stop.swap(_pace_groups);
 	}
-	_pacer_scheduler.reset();
+	for (auto &[_, group] : pace_groups_to_stop)
+	{
+		if (group == nullptr)
+		{
+			continue;
+		}
+		// Stop and clear release timers first so pending callbacks cannot keep
+		// queued frames or PaceGroup state alive after teardown.
+		if (group->scheduler)
+		{
+			group->scheduler->Stop();
+			group->scheduler->Clear();
+		}
+		group->packetize_running.store(false, std::memory_order_release);
+		group->packetize_queue.Stop();
+		if (group->packetize_thread.joinable())
+		{
+			group->packetize_thread.join();
+		}
+		group->packetize_queue.Clear();
+	}
+	pace_groups_to_stop.clear();
+
+	_initial_media_packet_buffer.Clear();
+	{
+		std::lock_guard<std::mutex> lock(_pending_rung_lock);
+		_pending_rung_keyframe_at.clear();
+	}
 
 	std::lock_guard<std::shared_mutex> lock(_packetizers_lock);
 	_packetizers.clear();
@@ -846,17 +1054,82 @@ std::shared_ptr<PayloadAttr> RtcStream::MakeRtxPayloadAttr(const std::shared_ptr
 
 bool RtcStream::OnRtpPacketized(std::shared_ptr<RtpPacket> packet)
 {
-	if (packet->IsLastPacketOfFrame() && _current_packetize_latency_stamps.arrival_us > 0)
+	if (packet->IsLastPacketOfFrame() && s_current_packetize_latency_stamps.arrival_us > 0)
 	{
-		packet->SetFrameLatencyStamps(_current_packetize_latency_stamps);
+		packet->SetFrameLatencyStamps(s_current_packetize_latency_stamps);
 	}
 
 	auto stream_packet = std::make_any<std::shared_ptr<RtpPacket>>(packet);
-	BroadcastPacket(stream_packet);
 
-	if (_rtx_enabled == true)
+	// Enqueue onto each session's dedicated send thread (RtcSession::SendOutgoingData).
+	// Avoid StreamWorker merge and avoid doing SRTP on the pace-group thread.
+	const bool is_red_payload =
+		packet->PayloadType() == static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE);
+	const bool is_video = packet->IsVideoPacket();
+
+	bool has_tracked_demand = false;
+	std::vector<std::shared_ptr<RtcSession>> target_sessions;
 	{
-		// Store for retransmission
+		std::shared_lock<std::shared_mutex> lock(_demand_lock);
+		has_tracked_demand = (_session_demanded_tracks.empty() == false);
+		if (has_tracked_demand)
+		{
+			auto it = _track_interested_sessions.find(packet->GetTrackId());
+			if (it == _track_interested_sessions.end())
+			{
+				return true;
+			}
+
+			target_sessions.reserve(it->second.size());
+			for (const auto session_id : it->second)
+			{
+				auto demand_it = _session_demanded_tracks.find(session_id);
+				if (demand_it == _session_demanded_tracks.end())
+				{
+					continue;
+				}
+
+				bool accept = false;
+				if (is_video)
+				{
+					if (is_red_payload)
+					{
+						accept = demand_it->second.red_enabled;
+					}
+					else
+					{
+						accept = (demand_it->second.red_enabled == false);
+					}
+				}
+				else
+				{
+					accept = true;
+				}
+
+				if (accept == false)
+				{
+					continue;
+				}
+
+				auto session = demand_it->second.session.lock();
+				if (session != nullptr)
+				{
+					target_sessions.push_back(std::move(session));
+				}
+			}
+		}
+	}
+
+	const bool will_deliver = has_tracked_demand ? (target_sessions.empty() == false) : (GetSessionCount() > 0);
+
+	// ULPFEC parity must be retransmittable too. With RED it takes media
+	// sequence numbers between frames, the receiver cannot tell a lost FEC
+	// packet from lost media and NACKs it, and libwebrtc's H.264 packet buffer
+	// holds every delta frame behind an unfilled gap until the next keyframe.
+	// Store the immutable stream packet in RTX history BEFORE enqueueing to
+	// session send threads so an immediate NACK cannot miss it.
+	if (will_deliver && _rtx_enabled == true)
+	{
 		auto history = GetHistory(packet->GetTrackId(), packet->PayloadType());
 		if (history != nullptr)
 		{
@@ -864,11 +1137,235 @@ bool RtcStream::OnRtpPacketized(std::shared_ptr<RtpPacket> packet)
 		}
 	}
 
+	if (has_tracked_demand)
+	{
+		for (const auto &session : target_sessions)
+		{
+			session->SendOutgoingData(stream_packet);
+		}
+	}
+	else if (will_deliver)
+	{
+		// Fallback for non-RtcSession pub::Session observers (e.g. RtcStreamStartupTest)
+		BroadcastPacket(stream_packet);
+	}
+
 	return true;
+}
+
+void RtcStream::SetSessionDemandedTracks(const std::shared_ptr<RtcSession> &session,
+										 std::unordered_set<uint32_t> current_track_ids,
+										 std::unordered_set<uint32_t> next_track_ids,
+										 bool red_enabled)
+{
+	if (session == nullptr)
+	{
+		return;
+	}
+
+	std::unique_lock<std::shared_mutex> lock(_demand_lock);
+	auto &demand			 = _session_demanded_tracks[session->GetId()];
+	demand.session			 = session;
+	demand.current_track_ids = std::move(current_track_ids);
+	demand.next_track_ids	 = std::move(next_track_ids);
+	demand.red_enabled		 = red_enabled;
+	RebuildDemandedTracksUnlocked();
+	LogDemandedTracksUnlocked();
+}
+
+void RtcStream::ClearSessionDemandedTracks(session_id_t session_id)
+{
+	std::unique_lock<std::shared_mutex> lock(_demand_lock);
+	if (_session_demanded_tracks.erase(session_id) == 0)
+	{
+		return;
+	}
+	RebuildDemandedTracksUnlocked();
+	LogDemandedTracksUnlocked();
+}
+
+bool RtcStream::HasSessionDemand() const
+{
+	std::shared_lock<std::shared_mutex> lock(_demand_lock);
+	return _session_demanded_tracks.empty() == false;
+}
+
+bool RtcStream::IsTrackDemanded(uint32_t track_id) const
+{
+	std::shared_lock<std::shared_mutex> lock(_demand_lock);
+	if (_session_demanded_tracks.empty())
+	{
+		// Fallback when generic pub::Session observers are attached (e.g. unit tests)
+		return GetSessionCount() > 0;
+	}
+	return _demanded_tracks.find(track_id) != _demanded_tracks.end();
+}
+
+bool RtcStream::IsTrackFullyDemanded(uint32_t track_id) const
+{
+	std::shared_lock<std::shared_mutex> lock(_demand_lock);
+	if (_session_demanded_tracks.empty())
+	{
+		return GetSessionCount() > 0;
+	}
+	return _fully_demanded_tracks.find(track_id) != _fully_demanded_tracks.end();
+}
+
+void RtcStream::RebuildDemandedTracksUnlocked()
+{
+	_demanded_tracks.clear();
+	_fully_demanded_tracks.clear();
+	_track_interested_sessions.clear();
+	for (const auto &entry : _session_demanded_tracks)
+	{
+		const auto session_id = entry.first;
+		const auto &demand	  = entry.second;
+		_fully_demanded_tracks.insert(demand.current_track_ids.begin(), demand.current_track_ids.end());
+		_demanded_tracks.insert(demand.current_track_ids.begin(), demand.current_track_ids.end());
+		_demanded_tracks.insert(demand.next_track_ids.begin(), demand.next_track_ids.end());
+
+		for (auto track_id : demand.current_track_ids)
+		{
+			_track_interested_sessions[track_id].insert(session_id);
+		}
+		for (auto track_id : demand.next_track_ids)
+		{
+			_track_interested_sessions[track_id].insert(session_id);
+		}
+	}
+
+	// Invalidate pending-rung keyframe holds for tracks that are no longer
+	// pending-only (either promoted to full demand or no longer demanded).
+	std::lock_guard<std::mutex> pending_lock(_pending_rung_lock);
+	for (auto it = _pending_rung_keyframe_at.begin(); it != _pending_rung_keyframe_at.end();)
+	{
+		const bool still_pending_only =
+			(_demanded_tracks.find(it->first) != _demanded_tracks.end()) &&
+			(_fully_demanded_tracks.find(it->first) == _fully_demanded_tracks.end());
+		if (!still_pending_only)
+		{
+			it = _pending_rung_keyframe_at.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}
+}
+
+void RtcStream::LogDemandedTracksUnlocked() const
+{
+	ov::String full;
+	for (auto track_id : _fully_demanded_tracks)
+	{
+		if (full.IsEmpty() == false)
+		{
+			full.Append(",");
+		}
+		full.AppendFormat("%u", track_id);
+	}
+
+	ov::String keyframe_only;
+	for (auto track_id : _demanded_tracks)
+	{
+		if (_fully_demanded_tracks.find(track_id) != _fully_demanded_tracks.end())
+		{
+			continue;
+		}
+		if (keyframe_only.IsEmpty() == false)
+		{
+			keyframe_only.Append(",");
+		}
+		keyframe_only.AppendFormat("%u", track_id);
+	}
+
+	logti("RtcStream(%s/%s) - WebRTC track demand: sessions=%zu full=[%s] keyframe_only=[%s]",
+		  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
+		  _session_demanded_tracks.size(),
+		  full.IsEmpty() ? "-" : full.CStr(),
+		  keyframe_only.IsEmpty() ? "-" : keyframe_only.CStr());
+}
+
+std::chrono::milliseconds RtcStream::GetPendingRungHoldWindow(uint32_t track_id) const
+{
+	int64_t max_pacing_delay_ms = 0;
+	if (_pacer_enabled)
+	{
+		if (_jitter_buffer_enabled)
+		{
+			max_pacing_delay_ms = std::max<int64_t>(max_pacing_delay_ms, _jitter_buffer_max_ms);
+		}
+		std::shared_lock<std::shared_mutex> lock(_pacers_lock);
+		auto it = _pacers.find(track_id);
+		if (it != _pacers.end() && it->second != nullptr)
+		{
+			max_pacing_delay_ms = std::max<int64_t>(max_pacing_delay_ms, it->second->GetCurrentDelayMs());
+		}
+	}
+
+	return std::max(kMinPendingRungHold,
+					std::chrono::milliseconds(max_pacing_delay_ms) + kPendingRungHoldHeadroom);
+}
+
+bool RtcStream::PassesDemandFilter(uint32_t track_id, bool is_keyframe, std::chrono::steady_clock::time_point now)
+{
+	bool demanded		= false;
+	bool fully_demanded = false;
+	{
+		std::shared_lock<std::shared_mutex> lock(_demand_lock);
+		if (_session_demanded_tracks.empty())
+		{
+			demanded	   = (GetSessionCount() > 0);
+			fully_demanded = demanded;
+		}
+		else
+		{
+			demanded	   = (_demanded_tracks.find(track_id) != _demanded_tracks.end());
+			fully_demanded = (_fully_demanded_tracks.find(track_id) != _fully_demanded_tracks.end());
+		}
+	}
+
+	const auto hold_window = GetPendingRungHoldWindow(track_id);
+
+	std::lock_guard<std::mutex> lock(_pending_rung_lock);
+	if (!demanded)
+	{
+		_pending_rung_keyframe_at.erase(track_id);
+		return false;
+	}
+
+	if (fully_demanded)
+	{
+		_pending_rung_keyframe_at.erase(track_id);
+		return true;
+	}
+
+	if (is_keyframe)
+	{
+		_pending_rung_keyframe_at[track_id] = now;
+		return true;
+	}
+
+	auto it = _pending_rung_keyframe_at.find(track_id);
+	if (it == _pending_rung_keyframe_at.end())
+	{
+		return false;
+	}
+	if (now >= it->second && (now - it->second) <= hold_window)
+	{
+		return true;
+	}
+	_pending_rung_keyframe_at.erase(it);
+	return false;
 }
 
 void RtcStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
 	// Capture arrival time at the very top so that any subsequent processing
 	// delay (notably SendBufferedPackets() at the Started→Prepared transition)
 	// does not leak into the Pacer's anchor.
@@ -882,9 +1379,26 @@ void RtcStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 
 	FlushInitialMediaPackets();
 
-	if (_pacer_enabled && PushToPacer(media_packet, arrival_time))
+	const auto track_id = media_packet->GetTrackId();
+
+	// Skip unused ladder rungs — packetizing every rendition for one viewer
+	// was the main remaining fan-in cost after per-group pacers.
+	if (IsTrackDemanded(track_id) == false)
 	{
-		// scheduled
+		return;
+	}
+
+	// Pending ABR target: packetize from the keyframe on until the session cuts over.
+	if (PassesDemandFilter(track_id, media_packet->IsKeyFrame(), arrival_time) == false)
+	{
+		return;
+	}
+
+	if (_pacer_enabled)
+	{
+		// Drop late frames during teardown instead of falling back to inline
+		// packetization while PaceGroup workers may still be stopping.
+		PushToPacer(media_packet, arrival_time);
 	}
 	else
 	{
@@ -894,6 +1408,11 @@ void RtcStream::SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 
 void RtcStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
 	auto arrival_time = std::chrono::steady_clock::now();
 
 	if (GetState() == State::CREATED)
@@ -904,9 +1423,16 @@ void RtcStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 
 	FlushInitialMediaPackets();
 
-	if (_pacer_enabled && PushToPacer(media_packet, arrival_time))
+	if (IsTrackDemanded(media_packet->GetTrackId()) == false)
 	{
-		// scheduled
+		return;
+	}
+
+	if (_pacer_enabled)
+	{
+		// Drop late frames during teardown instead of falling back to inline
+		// packetization while PaceGroup workers may still be stopping.
+		PushToPacer(media_packet, arrival_time);
 	}
 	else
 	{
@@ -917,7 +1443,17 @@ void RtcStream::SendAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 bool RtcStream::PushToPacer(const std::shared_ptr<MediaPacket> &media_packet,
 							std::chrono::steady_clock::time_point arrival_time)
 {
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return false;
+	}
+
 	std::shared_lock<std::shared_mutex> lock(_pacers_lock);
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return false;
+	}
+
 	auto it = _pacers.find(media_packet->GetTrackId());
 	if (it == _pacers.end())
 	{
@@ -945,7 +1481,7 @@ void RtcStream::FlushInitialMediaPackets()
 		return;
 	}
 
-	if (GetSessionCount() > 0)
+	if (GetSessionCount() > 0 || HasSessionDemand())
 	{
 		SendBufferedPackets();
 	}
@@ -960,17 +1496,31 @@ bool RtcStream::SendBufferedPackets()
 {
 	while (_initial_media_packet_buffer.IsEmpty() == false)
 	{
+		if (_stopping.load(std::memory_order_acquire))
+		{
+			return false;
+		}
 		auto buffered_media_packet = _initial_media_packet_buffer.Dequeue();
 		if (buffered_media_packet.has_value() == false)
 		{
 			continue;
 		}
 
-		auto media_packet = buffered_media_packet.value();
+		auto media_packet	= buffered_media_packet.value();
+		const auto track_id = media_packet->GetTrackId();
+		if (IsTrackDemanded(track_id) == false)
+		{
+			continue;
+		}
+		if (media_packet->GetMediaType() == cmn::MediaType::Video &&
+			PassesDemandFilter(track_id, media_packet->IsKeyFrame(), std::chrono::steady_clock::now()) == false)
+		{
+			continue;
+		}
 		// Bypass the Pacer for buffered packets. The buffer accumulates
 		// frames during the Started→Prepared window so the first frame can be
 		// delivered properly once playback begins; routing them through the
-		// Pacer would let the scheduler dispatch them on its own PTS-based
+		// Pacer would let the scheduler dispatch them on its own DTS-based
 		// timeline, decoupled from the Prepared transition.
 		if (media_packet->GetMediaType() == cmn::MediaType::Video)
 		{
@@ -987,13 +1537,24 @@ bool RtcStream::SendBufferedPackets()
 
 void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
-	// Checked after the pacer, so the pacer keeps its timing while no session exists
-	if (GetSessionCount() == 0)
+	if (_stopping.load(std::memory_order_acquire))
 	{
 		return;
 	}
 
-	auto media_track = GetTrack(media_packet->GetTrackId());
+	// Skip packetizing when no session is attached
+	if (GetSessionCount() == 0 && HasSessionDemand() == false)
+	{
+		return;
+	}
+
+	// Prefer the MediaPacket's stamped immutable track snapshot so frames queued
+	// asynchronously across a track update keep their matching timebase/metadata.
+	auto media_track = media_packet->GetTrack();
+	if (media_track == nullptr)
+	{
+		media_track = GetTrack(media_packet->GetTrackId());
+	}
 	if (media_track == nullptr)
 	{
 		logtw("RtcStream(%s/%s) - MediaTrack(%u) is not found", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), media_packet->GetTrackId());
@@ -1018,6 +1579,26 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 		codec_info.codec_specific.h26X = CodecSpecificInfoH26X();
 	}
 
+	if (codec_info.codec_type == MediaCodecId::H264)
+	{
+		bool warn = false;
+		{
+			std::lock_guard<std::mutex> lock(_bframe_check_lock);
+			auto last = _last_video_pts.find(media_track->GetId());
+			if (last != _last_video_pts.end() && media_packet->GetPts() < last->second &&
+				_bframe_warned_tracks.insert(media_track->GetId()).second)
+			{
+				warn = true;
+			}
+			_last_video_pts[media_track->GetId()] = media_packet->GetPts();
+		}
+		if (warn)
+		{
+			logtw("RtcStream(%s/%s) - Video track %u has B-frames. Chrome cannot decode them in software: a viewer without H.264 hardware decoding, or one whose hardware decoder hits any error, plays keyframes only until it reloads. Encode without B-frames (bframes=0) or play a transcoded rendition.",
+				  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), media_track->GetId());
+		}
+	}
+
 	memset(&rtp_video_header, 0, sizeof(RTPVideoHeader));
 
 	MakeRtpVideoHeader(media_track->GetId(), &codec_info, &rtp_video_header);
@@ -1040,26 +1621,51 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 	auto data		   = media_packet->GetData();
 	auto fragmentation = media_packet->GetFragHeader();
 
-	_current_packetize_latency_stamps = media_packet->GetFrameLatencyStamps();
-	packetizer->Packetize(frame_type,
-						  static_cast<uint32_t>(timestamp),
-						  ntp_timestamp,
-						  data->GetDataAs<uint8_t>(),
-						  data->GetLength(),
-						  fragmentation,
-						  &rtp_video_header);
-	_current_packetize_latency_stamps = FrameLatencyStamps{};
+	const auto packetize_started = std::chrono::steady_clock::now();
+	{
+		ScopedPacketizeLatencyStamps latency_scope(media_packet->GetFrameLatencyStamps());
+		packetizer->Packetize(frame_type,
+							  static_cast<uint32_t>(timestamp),
+							  ntp_timestamp,
+							  data->GetDataAs<uint8_t>(),
+							  data->GetLength(),
+							  fragmentation,
+							  &rtp_video_header);
+	}
+	const auto packetize_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+								  std::chrono::steady_clock::now() - packetize_started)
+								  .count();
+	// 16ms ≈ one frame at 60fps; sustained overruns on the pace thread stall that rung.
+	if (packetize_ms >= 16)
+	{
+		logtw("RtcStream(%s/%s) - PacketizeVideo track %u took %lldms (bytes=%zu key=%s bypass=%s)",
+			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), media_track->GetId(),
+			  static_cast<long long>(packetize_ms), data->GetLength(),
+			  frame_type == FrameType::VideoFrameKey ? "true" : "false",
+			  media_track->IsBypass() ? "true" : "false");
+	}
 }
 
 void RtcStream::PacketizeAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
-	// Checked after the pacer, so the pacer keeps its timing while no session exists
-	if (GetSessionCount() == 0)
+	if (_stopping.load(std::memory_order_acquire))
 	{
 		return;
 	}
 
-	auto media_track = GetTrack(media_packet->GetTrackId());
+	// Skip packetizing when no session is attached
+	if (GetSessionCount() == 0 && HasSessionDemand() == false)
+	{
+		return;
+	}
+
+	// Prefer the MediaPacket's stamped immutable track snapshot so frames queued
+	// asynchronously across a track update keep their matching timebase/sample rate.
+	auto media_track = media_packet->GetTrack();
+	if (media_track == nullptr)
+	{
+		media_track = GetTrack(media_packet->GetTrackId());
+	}
 	if (media_track == nullptr)
 	{
 		logtw("RtcStream(%s/%s) - MediaTrack(%u) is not found", GetApplication()->GetVHostAppName().CStr(), GetName().CStr(), media_packet->GetTrackId());
@@ -1080,19 +1686,21 @@ void RtcStream::PacketizeAudioFrame(const std::shared_ptr<MediaPacket> &media_pa
 	auto data		   = media_packet->GetData();
 	auto fragmentation = media_packet->GetFragHeader();
 
-	_current_packetize_latency_stamps = media_packet->GetFrameLatencyStamps();
-	packetizer->Packetize(frame_type,
-						  timestamp,
-						  ntp_timestamp,
-						  data->GetDataAs<uint8_t>(),
-						  data->GetLength(),
-						  fragmentation,
-						  nullptr);
-	_current_packetize_latency_stamps = FrameLatencyStamps{};
+	{
+		ScopedPacketizeLatencyStamps latency_scope(media_packet->GetFrameLatencyStamps());
+		packetizer->Packetize(frame_type,
+							  timestamp,
+							  ntp_timestamp,
+							  data->GetDataAs<uint8_t>(),
+							  data->GetLength(),
+							  fragmentation,
+							  nullptr);
+	}
 }
 
 uint16_t RtcStream::AllocateVP8PictureID(uint32_t track_id)
 {
+	std::lock_guard<std::mutex> lock(_vp8_picture_id_mutex);
 	auto &vp8_picture_id = _vp8_picture_id_map[track_id];
 
 	// PictureID is 7 bit or 15 bit. We use only 15 bit.
@@ -1248,12 +1856,13 @@ std::shared_ptr<RtpHistory> RtcStream::GetHistory(uint32_t track_id, uint8_t ori
 {
 	auto key = GetRtpHistoryKey(track_id, origin_payload_type);
 
-	if (_rtp_history_map.find(key) == _rtp_history_map.end())
+	auto it = _rtp_history_map.find(key);
+	if (it == _rtp_history_map.end())
 	{
 		return nullptr;
 	}
 
-	return _rtp_history_map[key];
+	return it->second;
 }
 
 std::shared_ptr<RtxRtpPacket> RtcStream::GetRtxRtpPacket(uint32_t track_id, uint8_t origin_payload_type, uint16_t origin_sequence_number)

@@ -303,6 +303,9 @@ namespace ov
 
 		bool SendFromTo(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data);
 		bool SendFromTo(const SocketAddressPair &address_pair, const void *data, size_t length);
+		// Inline UDP datagram send with bounded EAGAIN poll retry (for dedicated media send threads;
+		// bypasses the epoll dispatch queue without blocking control traffic on SendFromTo()).
+		bool SendFromToDirect(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data, int retry_budget_ms = 50);
 
 		// On success, `data->GetLength()` equals the received byte count and this returns `nullptr`.
 		// A length of `0` means either "retry later" (`EAGAIN`/non-blocking with no data)
@@ -604,6 +607,7 @@ namespace ov
 		// Waits until a blocking connect in progress completes, closes or times out, and returns its error
 		std::shared_ptr<const SocketError> WaitForConnectResult(int timeout_msec);
 		ssize_t HandleSendError(const size_t total_sent);
+		ssize_t HandleSendError(const size_t total_sent, int error_code);
 
 		bool DispatchEventsAfterAppendCommand();
 
@@ -614,7 +618,7 @@ namespace ov
 
 		ssize_t SendInternal(const std::shared_ptr<const Data> &data);
 		ssize_t SendToInternal(const SocketAddress &address, const std::shared_ptr<const Data> &data);
-		ssize_t SendFromToInternal(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data);
+		ssize_t SendFromToInternal(const SocketAddressPair &address_pair, const std::shared_ptr<const Data> &data, int retry_budget_ms = 0, bool *out_sent = nullptr);
 
 		virtual String ToString(const char *class_name) const;
 
