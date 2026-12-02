@@ -4,6 +4,33 @@ This file tracks all features, fixes, CI workflows, and modifications maintained
 
 ---
 
+## 2026-12-02
+
+### Added
+- **WebRTC publisher resilience, ABR, and send-path upgrades** (`438efb39`, `b6843384`, `c7b7629b`, `d4420885`)
+  - **Per-rung pacing & send-path isolation (`438efb39`)**:
+    - Added `<Publishers><WebRTC><JitterBufferDelay><Min>` (default `20` ms) and `<Max>` (default `500` ms) with parent-level `0 <= Min <= Max <= 5000` validation (`src/config/items/virtual_hosts/applications/publishers/webrtc_publisher.h`).
+    - Added `PaceGroupMap` (`src/modules/pacer/pace_group_map.*`) with per-video-rung packetize worker threads, dedicated per-session send threads with bounded 24,000-packet queue (`src/publishers/webrtc/rtc_session.*`, `rtc_stream.*`), 16 MiB ICE UDP `SO_SNDBUF`/`SO_RCVBUF` (`src/modules/ice/ice_port.cpp`), media-only inline UDP `SendFromToDirect()` (`src/base/ovsocket/socket.*`), and `?rendition=<name>` initial rendition selection for both WebSocket and WHEP sessions.
+  - **TWCC packet-train ABR & opt-in congestion controls (`c7b7629b`)**:
+    - Upgraded `RtcBandwidthEstimator` (`src/publishers/webrtc/rtc_bandwidth_estimator.*`) with O(log N) prefix-sum packet-train capacity estimation, per-stream 24-bit signed TWCC `reference_time` unwrapping, send-order frame finalization with wrap-aware sequence deduplication, commit-timed ABR settling/backoff, and REMB suppression while TWCC flows.
+    - Added opt-in `<Publishers><WebRTC>` settings (all default `false`): `<SendPacing>` (per-session 2.5× token bucket with 1-keyframe burst and RTX preemption), `<VideoShedding>` (drops video to next keyframe on pinned/lowest-rung congestion while keeping audio alive), and `<PlayoutDelay><Adaptive>` (raises per-session min playout delay on sustained high-RTT loss using RTCP RR / TWCC RTT, with `0 <= Min <= Max <= 40950` validation).
+    - Increased `MAX_RTP_RECORDS` from `1500` to `8192` (`src/publishers/webrtc/rtc_common_types.h`).
+    - Updated `docs/streaming/webrtc-publishing.md`, `docs/configuration/README.md`, and `misc/conf_examples/Server.xml`.
+  - **WHEP resilience parity & OpenMetrics v2 WebRTC telemetry (`d4420885`)**:
+    - Extended `WhepNegotiator` and `RtcRtpRewriteRule` (`src/publishers/webrtc/whep_negotiator.cpp`, `rtc_rtp_rewrite_rule.*`) to negotiate RED + ULPFEC (+ optional RED-RTX with clock-rate matching), `transport-wide-cc` + `a=rtcp-fb:<pt> transport-cc`, `abs-send-time`, `playout-delay`, and RFC 8285 `/recvonly`→`/sendonly` extmap directions, with inner RED block PT and RFC 5109 ULPFEC PT/extension parity rewriting (preserving raw RTP fallback when RED is not offered).
+    - Added lock-free OpenMetrics v2 resilience families (`src/monitoring/openmetrics/webrtc_resilience_metrics.*`, `src/api_server/controllers/v2/metrics/openmetrics_renderer.cpp`) under `stream` and `session` collectors: `ome_{stream,session}_webrtc_rtx_sent_packets_total`, `ome_{stream,session}_webrtc_rtx_dropped_requests_total{reason}`, `ome_{stream,session}_webrtc_ulpfec_sent_packets_total`, `ome_{stream,session}_webrtc_shed_video_frames_total`, `ome_{stream,session}_webrtc_send_queue_dropped_packets_total`, and `ome_session_webrtc_playout_delay_min_seconds`.
+- **WebRTC / WHIP ingest hardening for poor uplinks** (`ce8946b9`)
+  - Added `<Providers><WebRTC><TransportCc><Enable>` (default `true`), `<FeedbackIntervalMs>` (default `100`, range `10..5000`), and `<PliMinIntervalMs>` (default `1000`) (`src/config/items/virtual_hosts/applications/providers/webrtc_provider.h`, `docs/live-source/webrtc.md`, `misc/conf_examples/Server.xml`).
+  - Hardened ingest TWCC SDP negotiation (exact URI & extmap direction, session-level fallback, RFC 4585 wildcard `a=rtcp-fb:*` for GStreamer `whipsink`, and `a=rtcp-rsize` / compound RR fallback) and feedback generation (unwrapped sequence-ordered arrival window, startup/late-packet reordering, deadline-driven flushing via 20 ms provider tick, RFC 3550 padding, malformed chunk rejection).
+  - Hardened unrecoverable video loss recovery with non-NACK incomplete-frame deadlines, reorder-window gap detection, per-SSRC bidirectional PLI/FIR cooldown (`KeyframeRequestGate`), capability-gated PLI/FIR sends, and RTP extension parser bounds validation (`src/modules/rtp_rtcp/rtp_packet.cpp`).
+
+### Fixed
+- **Pacer decode order, catch-up burst clamping & SRTP key publish race** (`438efb39`): anchored `FramePacer` on DTS with FIFO absolute deadlines, `arrival + delay` cap, backward DTS reset, weak `PaceGroup` timer capture, `_stopping` teardown gating, and atomic `SrtpTransport` adapter publication.
+- **RTX / NACK correctness, bounded ULPFEC worker & wire cleanliness** (`b6843384`): fixed `RtpHistory` slot-reuse cache eviction, full multi-seq `ProcessNACK` retransmission with verified sent-log seq, 64-bit monotonic keyframe-cutoff index, 1× measured-rate RTX token bucket, `ReannounceFecPadding`, per-mask-bit `RemapFecSnBase`, independent RED/ULPFEC/RED-RTX capability tracking, off-thread `UlpfecEncodeWorker` (with 3 ms post-frame emit wait and normalized mutable extensions), removed expired `framemarking` extension, and stripped H.264 AUD + timing-only SEI using RBSP unescaping while preserving captions and `pic_struct` SEI.
+- **Monitoring session counter drift & deleted stream latency resurrection** (`624c12b1`): added serialized `ReleaseSessions()` in `Monitoring` (`src/monitoring/monitoring.*`, `stream_metrics.h`) and retired-stream gating in `FrameLatencyManager` (`src/monitoring/openmetrics/frame_latency.*`).
+
+---
+
 ## 2026-11-29
 
 ### Added
