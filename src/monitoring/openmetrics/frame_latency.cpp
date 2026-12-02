@@ -365,6 +365,8 @@ namespace mon::openmetrics
 		{
 			std::unique_lock<std::shared_mutex> lock(_tracks_mutex);
 			_tracks.clear();
+			_retired_stream_ids.clear();
+			_retired_stream_order.clear();
 		}
 
 		bool enable = config.IsEnabled();
@@ -391,15 +393,22 @@ namespace mon::openmetrics
 		}
 		std::unique_lock<std::shared_mutex> lock(_tracks_mutex);
 		_tracks.clear();
+		_retired_stream_ids.clear();
+		_retired_stream_order.clear();
 	}
 
 	std::shared_ptr<TrackLatencyEntry> FrameLatencyManager::GetOrCreateTrack(const info::Stream &output_stream,
 																			 uint32_t track_id,
 																			 cmn::MediaType media_type)
 	{
-		uint64_t key = MakeTrackKey(output_stream.GetId(), track_id);
+		const auto stream_id = output_stream.GetId();
+		uint64_t key		 = MakeTrackKey(stream_id, track_id);
 		{
 			std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
+			if (_retired_stream_ids.find(stream_id) != _retired_stream_ids.end())
+			{
+				return nullptr;
+			}
 			auto it = _tracks.find(key);
 			if (it != _tracks.end())
 			{
@@ -408,6 +417,10 @@ namespace mon::openmetrics
 		}
 
 		std::unique_lock<std::shared_mutex> lock(_tracks_mutex);
+		if (_retired_stream_ids.find(stream_id) != _retired_stream_ids.end())
+		{
+			return nullptr;
+		}
 		auto it = _tracks.find(key);
 		if (it != _tracks.end())
 		{
@@ -442,6 +455,10 @@ namespace mon::openmetrics
 		if (stamps.from_ovt_origin && stamps.origin_arrival_us > 0 && stamps.origin_send_us > 0 && stamps.arrival_us > 0)
 		{
 			auto entry = GetOrCreateTrack(output_stream, packet->GetTrackId(), mt);
+			if (entry == nullptr)
+			{
+				return;
+			}
 			entry->origin_stamps_seen.store(true, std::memory_order_release);
 			entry->spans[static_cast<size_t>(LatencySpan::Ingest)]->Observe(
 				stamps.origin_send_us - stamps.origin_arrival_us, stamps.has_pts, stamps.pts);
@@ -482,6 +499,10 @@ namespace mon::openmetrics
 		}
 
 		auto entry = GetOrCreateTrack(output_stream, track_id, media_type);
+		if (entry == nullptr)
+		{
+			return;
+		}
 
 		int64_t egress_us = send_us - stamps.arrival_us;
 		entry->spans[static_cast<size_t>(LatencySpan::Egress)]->Observe(egress_us, stamps.has_pts, stamps.pts, session_id);
@@ -502,6 +523,12 @@ namespace mon::openmetrics
 		}
 	}
 
+	void FrameLatencyManager::OnStreamCreated(info::stream_id_t output_stream_id)
+	{
+		std::unique_lock<std::shared_mutex> lock(_tracks_mutex);
+		_retired_stream_ids.erase(output_stream_id);
+	}
+
 	void FrameLatencyManager::OnStreamDeleted(info::stream_id_t output_stream_id)
 	{
 		std::unique_lock<std::shared_mutex> lock(_tracks_mutex);
@@ -514,6 +541,16 @@ namespace mon::openmetrics
 			else
 			{
 				++it;
+			}
+		}
+
+		if (_retired_stream_ids.insert(output_stream_id).second)
+		{
+			_retired_stream_order.push_back(output_stream_id);
+			while (_retired_stream_order.size() > kMaxRetiredStreamIds)
+			{
+				_retired_stream_ids.erase(_retired_stream_order.front());
+				_retired_stream_order.pop_front();
 			}
 		}
 	}

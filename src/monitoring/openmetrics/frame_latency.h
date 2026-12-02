@@ -15,12 +15,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mon::openmetrics
@@ -181,6 +183,7 @@ namespace mon::openmetrics
 							   int64_t send_us,
 							   SessionEgressLatency *session_latency);
 
+		void OnStreamCreated(info::stream_id_t output_stream_id);
 		void OnStreamDeleted(info::stream_id_t output_stream_id);
 
 		// Snapshot of all tracks recorded for a given output stream ID
@@ -210,6 +213,11 @@ namespace mon::openmetrics
 		mutable std::shared_mutex _tracks_mutex;
 		// Key: (output_stream_id << 32) | track_id
 		std::unordered_map<uint64_t, std::shared_ptr<TrackLatencyEntry>> _tracks;
+		// Retired stream IDs whose entries were deleted; late async WebRTC sends for these
+		// IDs must not repopulate _tracks. Bounded FIFO so long-running servers stay bounded.
+		static constexpr size_t kMaxRetiredStreamIds = 65536;
+		std::unordered_set<info::stream_id_t> _retired_stream_ids;
+		std::deque<info::stream_id_t> _retired_stream_order;
 
 		ov::DelayQueue _debug_timer{"FrameLatencyLog"};
 		std::atomic<bool> _timer_running{false};

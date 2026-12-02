@@ -277,6 +277,11 @@ TEST(OpenMetricsFeaturesTest, FrameLatencySpansExclusionsSessionCapAndDebugLog)
 
 	mgr->OnStreamDeleted(42);
 	EXPECT_TRUE(mgr->GetStreamSnapshots(42).empty());
+
+	// A late WebRTC send arriving after stream deletion must not recreate latency entries.
+	mgr->OnWebRtcFrameSent(out_stream, 0, cmn::MediaType::Video, 100, st1, 1095000, &sess_lat);
+	EXPECT_TRUE(mgr->GetStreamSnapshots(42).empty());
+
 	mgr->Stop();
 }
 
