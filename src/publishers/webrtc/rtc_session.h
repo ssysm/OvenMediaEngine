@@ -11,11 +11,13 @@
 #include <monitoring/monitoring.h>
 #include <monitoring/openmetrics/frame_latency.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 
@@ -125,6 +127,16 @@ public:
 		return _red_enabled;
 	}
 
+	bool IsUlpfecEnabled() const
+	{
+		return _ulpfec_enabled;
+	}
+
+	bool IsRedRtxEnabled() const
+	{
+		return _red_rtx_enabled;
+	}
+
 	// WHEP (ssysm fork): a session negotiated over WHEP has no signalling WebSocket, and the player
 	// picked the payload types and extension ids, so each sent packet is rewritten with `rule`.
 	// Must be called before the session is added to the stream.
@@ -191,8 +203,19 @@ public:
 	}
 
 private:
+	struct PendingRtx
+	{
+		std::shared_ptr<RtpPacket> packet;
+		uint64_t packet_index = 0;
+		uint16_t original_sequence_number = 0;
+		bool is_padding_replay = false;
+	};
+
+	void NegotiateVideoCapabilities(const MediaDescription &peer_media_desc);
 	bool ProcessReceiverReport(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info);
+	void ReannounceFecPadding(const std::shared_ptr<RtcStream> &stream, uint16_t repaired_sequence_number);
+	bool RemapFecSnBase(RtpPacket &fec_packet, uint16_t &out_mapped_sn_base);
 	bool ProcessTransportCc(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessRemb(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	// For an audio packet, audio_slot_index receives the slot (m=audio section) that carries it
@@ -203,6 +226,14 @@ private:
 	void SendThreadProc();
 	size_t GetSendQueueSize() const;
 	void FinishKeyframeDrain(const char *reason);
+	// Hands an RTX packet to the send thread, which sends it ahead of queued media
+	void EnqueueRtx(PendingRtx &&pending);
+	void SendQueuedRtx();
+	void SendRtx(const PendingRtx &pending);
+	void UpdateMediaRateSample(size_t bytes);
+	bool IsSupersededByKeyframe(uint64_t packet_index) const;
+	// Single send-side 1x RTX token bucket shared by repairs and padding replays.
+	bool ConsumeRtxBudget(size_t bytes);
 
 	uint8_t GetOriginPayloadTypeFromRedRtpPacket(const std::shared_ptr<const RedRtpPacket> &red_rtp_packet);
 
@@ -245,7 +276,9 @@ private:
 	std::vector<AudioSlot> _audio_slots;
 
 	bool _red_enabled = false;
+	bool _ulpfec_enabled = false;
 	bool _rtx_enabled = false;
+	bool _red_rtx_enabled = false;
 	bool _video_transport_cc_enabled = false;
 
 	uint16_t _rtx_sequence_number = 1;
@@ -259,9 +292,15 @@ private:
 	// here is invisible as packetsLost and manifests as freezes. Prefer growth
 	// + EAGAIN backpressure; drop only under extreme backlog (~2s at 4K).
 	static constexpr size_t kHardDropQueuePackets = 24000;
+	static constexpr size_t kHardDropRtxQueuePackets = 8000;
 	mutable std::mutex _send_queue_mutex;
 	std::condition_variable _send_queue_cv;
 	std::deque<std::shared_ptr<RtpPacket>> _send_queue;
+	// Retransmissions, sent ahead of queued media (which is newer and cannot be shown before the repair anyway).
+	std::deque<PendingRtx> _rtx_queue;
+	// Pending padding-replay packet counts per session sequence number (guarded by _send_queue_mutex)
+	// so overlapping repairs coalesce instead of enqueuing duplicate padding replays.
+	std::unordered_map<uint16_t, size_t> _pending_padding_replay_counts;
 	bool _send_queue_open = false;
 
 	std::mutex _send_thread_mutex;
@@ -269,6 +308,21 @@ private:
 	std::atomic<uint64_t> _send_queue_drops{0};
 	std::atomic<uint64_t> _send_enqueued{0};
 	std::atomic<uint64_t> _send_processed{0};
+
+	// Retransmission guards (ProcessNACK). Retransmissions go before media, so under congestion they
+	// could fill the path on their own: lost again, NACKed again, while new media starved. They get
+	// at most kRtxRateFactor x the media rate, and nothing older than the newest keyframe once that
+	// keyframe has had time to arrive.
+	static constexpr double kRtxRateFactor = 1.0;
+	static constexpr int64_t kKeyframeSupersedesMs = 200;
+	static constexpr uint64_t kMinRtxBurstBytes = 64 * 1024;
+	std::atomic<uint64_t> _rtx_burst_bytes{0};
+	std::atomic<double> _media_bytes_per_second{0.0};
+	uint64_t _media_bytes_in_window = 0;
+	std::chrono::steady_clock::time_point _media_window_start{};
+	std::mutex _rtx_budget_mutex;
+	double _rtx_tokens = 0.0;
+	std::chrono::steady_clock::time_point _rtx_refilled_at{};
 
 	// Keyframe send-drain instrumentation (seq assigned here → HOL freezes).
 	bool _kf_drain_active		= false;
@@ -296,6 +350,18 @@ private:
 
 	std::atomic<bool> _has_sent_video_packet{false};
 	uint16_t _video_rtp_sequence_number = 0;
+	// Stream -> session video sequence numbers of recently sent packets (send thread only), so that
+	// ULPFEC's SN base can be moved into this session's numbering
+	struct SequenceMapping
+	{
+		uint32_t track_id = 0;
+		uint16_t origin = 0;
+		uint16_t session = 0;
+		bool valid = false;
+		bool is_fec = false;
+	};
+	static constexpr size_t kSequenceMapSize = 2048;
+	std::array<SequenceMapping, kSequenceMapSize> _video_sequence_map{};
 	uint16_t _wide_sequence_number = 0;
 
 	///////////////////////////////////////////////
@@ -323,6 +389,7 @@ private:
 	// For NACK
 	struct RtpSentLog
 	{
+		uint64_t _packet_index = 0;
 		uint16_t _wide_sequence_number = 0;
 		uint16_t _sequence_number = 0;
 
@@ -333,6 +400,8 @@ private:
 		uint32_t _ssrc = 0;
 		uint32_t _timestamp = 0;
 		bool _marker = false;
+		bool _is_fec = false;
+		uint16_t _fec_sn_base = 0;
 
 		uint32_t _sent_bytes = 0;
 		std::chrono::system_clock::time_point _sent_time;
@@ -345,10 +414,22 @@ private:
 	};
 	// video sequence number % MAX_RTP_RECORDS : RtpSentRecord	
 	std::unordered_map<uint16_t, std::shared_ptr<RtpSentLog>> _video_rtp_sent_record_map;
-	std::shared_mutex _rtp_record_map_lock;
+	mutable std::shared_mutex _rtp_record_map_lock;
+	// Newest video and keyframe state (guarded by _rtp_record_map_lock)
+	uint64_t _video_sent_packet_index = 0;
+	uint16_t _newest_video_sent_sequence_number = 0;
+	bool _has_sent_video_record = false;
+	bool _has_sent_keyframe = false;
+	uint64_t _newest_keyframe_packet_index = 0;
+	int64_t _newest_keyframe_sent_ms = 0;  // steady clock
+	// Pending keyframe: cutoff only arms after every packet of the keyframe finishes sending successfully.
+	bool _pending_keyframe_active = false;
+	bool _pending_keyframe_all_sent = false;
+	uint32_t _pending_keyframe_timestamp = 0;
+	uint64_t _pending_keyframe_start_index = 0;
 	// `origin_payload_type` is the payload type of the stream's packet (the RTX history key), which a WHEP
 	// session's copy no longer has after the rewrite; -1 takes the packet's own
-	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number, int16_t origin_payload_type = -1);
+	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number, int16_t origin_payload_type = -1, bool sent = true, uint16_t fec_sn_base = 0);
 	std::shared_ptr<RtpSentLog> TraceRtpSentByVideoSeqNo(uint16_t sequence_number);
 	/////////////////////////////// For NACK
 

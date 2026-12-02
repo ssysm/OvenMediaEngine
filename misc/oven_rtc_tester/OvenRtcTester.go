@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 	"net/url"
@@ -543,6 +544,10 @@ func (c *omeClient) run(url string) error {
 		}()
 
 		prev_seq := uint16(0)
+		frameIsKey := false
+		hasFrameTimestamp := false
+		frameTimestamp := uint32(0)
+		videoCodec := strings.ToLower(track.Codec().MimeType)
 		startTimestamp := uint32(0)
 		last_report_time := time.Now().AddDate(0, 0, -1)
 
@@ -575,16 +580,31 @@ func (c *omeClient) run(url string) error {
 
 			switch track.Kind() {
 			case webrtc.RTPCodecTypeVideo:
+				if hasFrameTimestamp && rtp.Timestamp != frameTimestamp {
+					frameIsKey = false
+				}
+				frameTimestamp = rtp.Timestamp
+				hasFrameTimestamp = true
+
+				// OME no longer sends the framemarking extension this used to read: no browser
+				// negotiates it. Inspect the codec payload instead.
+				switch videoCodec {
+				case "video/h264":
+					if isH264KeyframePacket(rtp.Payload) {
+						frameIsKey = true
+					}
+				case "video/vp8":
+					if isVP8KeyframePacket(rtp.Payload) {
+						frameIsKey = true
+					}
+				}
 				if rtp.Marker {
 					c.stat.totalVideoFrames++
 
-					framemarking := rtp.GetExtension(1)
-					if len(framemarking) > 0 {
-						// Start && Keyframe
-						if uint8(framemarking[0]) & 0x20 != 0 {
-							c.stat.totalVideoKeyframes++
-						}
+					if frameIsKey {
+						c.stat.totalVideoKeyframes++
 					}
+					frameIsKey = false
 
 					c.stat.videoRtpTimestampElapsedMSec = int64((float64(rtp.Timestamp-startTimestamp) / float64(track.Codec().ClockRate) * 1000))
 
@@ -681,6 +701,72 @@ func (c *omeClient) stop() error {
 }
 
 // utilities
+func isH264KeyframePacket(p []byte) bool {
+	if len(p) == 0 {
+		return false
+	}
+	switch nalType := p[0] & 0x1f; nalType {
+	case 5:
+		return true
+	case 24:
+		// STAP-A (RFC 6184): walk all aggregated NAL units (e.g. SPS, PPS, IDR).
+		offset := 1
+		for offset+2 <= len(p) {
+			naluSize := int(p[offset])<<8 | int(p[offset+1])
+			offset += 2
+			if naluSize == 0 || offset+naluSize > len(p) {
+				break
+			}
+			if p[offset]&0x1f == 5 {
+				return true
+			}
+			offset += naluSize
+		}
+	case 28:
+		// FU-A start fragment carrying an IDR slice.
+		return len(p) >= 2 && (p[1]&0x80) != 0 && (p[1]&0x1f) == 5
+	}
+	return false
+}
+
+func isVP8KeyframePacket(p []byte) bool {
+	if len(p) < 2 {
+		return false
+	}
+	// RFC 7741: keyframe bit (P=0) is only present at the start of partition 0 (S=1, PID=0).
+	if (p[0]&0x10) == 0 || (p[0]&0x07) != 0 {
+		return false
+	}
+	offset := 1
+	if (p[0] & 0x80) != 0 {
+		if offset >= len(p) {
+			return false
+		}
+		ext := p[offset]
+		offset++
+		if (ext & 0x80) != 0 { // I: PictureID
+			if offset >= len(p) {
+				return false
+			}
+			if (p[offset] & 0x80) != 0 { // M: 15-bit PictureID
+				offset += 2
+			} else {
+				offset++
+			}
+		}
+		if (ext & 0x40) != 0 { // L: TL0PICIDX
+			offset++
+		}
+		if (ext & 0x30) != 0 { // T or K: TID/Y/KEYIDX
+			offset++
+		}
+	}
+	if offset >= len(p) {
+		return false
+	}
+	return (p[offset] & 0x01) == 0
+}
+
 func CountDecimal(b int64) string {
 	const unit = 1000
 	if b < unit {

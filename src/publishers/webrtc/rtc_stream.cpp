@@ -15,7 +15,6 @@
 #include <modules/bitstream/h264/h264_decoder_configuration_record.h>
 #include <modules/bitstream/nalu/nal_stream_converter.h>
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_abs_send_time.h>
-#include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_framemarking.h>
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension_playout_delay.h>
 
 #include "rtc_application.h"
@@ -71,7 +70,6 @@ a=mid:ifUNok
 a=setup:actpass
 a=rtcp-mux
 a=msid:a6Dt3TF7zAXnsj0SECUobPQNRvhH2r5YqieJ aSo7tDegF8TYyC6U2NR9qM5vm1dQrGjZBuVL
-a=extmap:1 urn:ietf:params:rtp-hdrext:framemarking
 a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 a=rtpmap:98 H264/90000
 a=fmtp:98 packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1
@@ -515,8 +513,21 @@ bool RtcStream::Stop()
 		_pending_rung_keyframe_at.clear();
 	}
 
-	std::lock_guard<std::shared_mutex> lock(_packetizers_lock);
-	_packetizers.clear();
+	// Wait for any admitted inline PacketizeVideoFrame / PacketizeAudioFrame calls
+	// to exit and release their shared_ptr<RtpPacketizer> before releasing _packetizers
+	// and joining UlpfecEncodeWorker threads.
+	{
+		std::unique_lock<std::shared_mutex> drain_lock(_inline_packetize_lock);
+	}
+
+	// Release packetizers (and join their UlpfecEncodeWorker threads) outside
+	// _packetizers_lock after all PaceGroup and inline packetizers have exited.
+	std::map<uint32_t, std::shared_ptr<RtpPacketizer>> packetizers_to_destroy;
+	{
+		std::lock_guard<std::shared_mutex> lock(_packetizers_lock);
+		packetizers_to_destroy.swap(_packetizers);
+	}
+	packetizers_to_destroy.clear();
 
 	if (GetState() != State::STARTED)
 	{
@@ -905,7 +916,9 @@ std::shared_ptr<MediaDescription> RtcStream::MakeVideoDescription(const ov::Stri
 	{
 		video_media_desc->SetRtxSsrc(_video_rtx_ssrc);
 	}
-	video_media_desc->AddExtmap(RTP_HEADER_EXTENSION_FRAMEMARKING_ID, RTP_HEADER_EXTENSION_FRAMEMARKING_ATTRIBUTE);
+	// No framemarking (draft-ietf-avtext-framemarking, expired): no browser negotiates it, and an
+	// extension the answer leaves out still went on every video packet ("Unidentified extension" in
+	// Chrome's log for every RED packet).
 
 	// Experimental Code
 	if (_playout_delay_enabled == true)
@@ -1065,6 +1078,7 @@ bool RtcStream::OnRtpPacketized(std::shared_ptr<RtpPacket> packet)
 	// Avoid StreamWorker merge and avoid doing SRTP on the pace-group thread.
 	const bool is_red_payload =
 		packet->PayloadType() == static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE);
+	const bool is_fec_payload = packet->IsUlpfec();
 	const bool is_video = packet->IsVideoPacket();
 
 	bool has_tracked_demand = false;
@@ -1094,7 +1108,9 @@ bool RtcStream::OnRtpPacketized(std::shared_ptr<RtpPacket> packet)
 				{
 					if (is_red_payload)
 					{
-						accept = demand_it->second.red_enabled;
+						accept = is_fec_payload
+									 ? (demand_it->second.red_enabled && demand_it->second.ulpfec_enabled)
+									 : demand_it->second.red_enabled;
 					}
 					else
 					{
@@ -1156,7 +1172,8 @@ bool RtcStream::OnRtpPacketized(std::shared_ptr<RtpPacket> packet)
 void RtcStream::SetSessionDemandedTracks(const std::shared_ptr<RtcSession> &session,
 										 std::unordered_set<uint32_t> current_track_ids,
 										 std::unordered_set<uint32_t> next_track_ids,
-										 bool red_enabled)
+										 bool red_enabled,
+										 bool ulpfec_enabled)
 {
 	if (session == nullptr)
 	{
@@ -1169,6 +1186,7 @@ void RtcStream::SetSessionDemandedTracks(const std::shared_ptr<RtcSession> &sess
 	demand.current_track_ids = std::move(current_track_ids);
 	demand.next_track_ids	 = std::move(next_track_ids);
 	demand.red_enabled		 = red_enabled;
+	demand.ulpfec_enabled	 = ulpfec_enabled;
 	RebuildDemandedTracksUnlocked();
 	LogDemandedTracksUnlocked();
 }
@@ -1211,11 +1229,23 @@ bool RtcStream::IsTrackFullyDemanded(uint32_t track_id) const
 	return _fully_demanded_tracks.find(track_id) != _fully_demanded_tracks.end();
 }
 
+bool RtcStream::NeedsRawRtpFanout(uint32_t track_id) const
+{
+	std::shared_lock<std::shared_mutex> lock(_demand_lock);
+	if (_session_demanded_tracks.empty())
+	{
+		// Fallback when generic pub::Session observers are attached (e.g. unit tests)
+		return GetSessionCount() > 0;
+	}
+	return _tracks_needing_raw_rtp.find(track_id) != _tracks_needing_raw_rtp.end();
+}
+
 void RtcStream::RebuildDemandedTracksUnlocked()
 {
 	_demanded_tracks.clear();
 	_fully_demanded_tracks.clear();
 	_track_interested_sessions.clear();
+	_tracks_needing_raw_rtp.clear();
 	for (const auto &entry : _session_demanded_tracks)
 	{
 		const auto session_id = entry.first;
@@ -1227,10 +1257,18 @@ void RtcStream::RebuildDemandedTracksUnlocked()
 		for (auto track_id : demand.current_track_ids)
 		{
 			_track_interested_sessions[track_id].insert(session_id);
+			if (demand.red_enabled == false)
+			{
+				_tracks_needing_raw_rtp.insert(track_id);
+			}
 		}
 		for (auto track_id : demand.next_track_ids)
 		{
 			_track_interested_sessions[track_id].insert(session_id);
+			if (demand.red_enabled == false)
+			{
+				_tracks_needing_raw_rtp.insert(track_id);
+			}
 		}
 	}
 
@@ -1542,6 +1580,14 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 		return;
 	}
 
+	// Keep _inline_packetize_lock held across GetPacketizer() and Packetize() so Stop()
+	// drains admitted inline packetizers before releasing _packetizers.
+	std::shared_lock<std::shared_mutex> packetize_lock(_inline_packetize_lock);
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
 	// Skip packetizing when no session is attached
 	if (GetSessionCount() == 0 && HasSessionDemand() == false)
 	{
@@ -1648,6 +1694,12 @@ void RtcStream::PacketizeVideoFrame(const std::shared_ptr<MediaPacket> &media_pa
 
 void RtcStream::PacketizeAudioFrame(const std::shared_ptr<MediaPacket> &media_packet)
 {
+	if (_stopping.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
+	std::shared_lock<std::shared_mutex> packetize_lock(_inline_packetize_lock);
 	if (_stopping.load(std::memory_order_acquire))
 	{
 		return;

@@ -50,6 +50,8 @@ public:
 	// Moves the SN base in the FEC packet that `packet` carries as a RED block by `delta`, for a sender that
 	// renumbers the stream; a retransmission's payload starts after its OSN, so it works the same
 	static bool ShiftSequenceNumberBase(RtpPacket *packet, uint16_t delta);
+	// Sets the SN base in the FEC packet that `packet` carries as a RED block to `sequence_number_base`.
+	static bool SetSequenceNumberBase(RtpPacket *packet, uint16_t sequence_number_base);
 
 private:
 	struct ProtectedPacket

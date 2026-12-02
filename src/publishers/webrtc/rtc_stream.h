@@ -71,7 +71,8 @@ public:
 	void SetSessionDemandedTracks(const std::shared_ptr<RtcSession> &session,
 								  std::unordered_set<uint32_t> current_track_ids,
 								  std::unordered_set<uint32_t> next_track_ids,
-								  bool red_enabled);
+								  bool red_enabled,
+								  bool ulpfec_enabled = false);
 	void ClearSessionDemandedTracks(session_id_t session_id);
 	bool IsTrackDemanded(uint32_t track_id) const;
 	bool IsTrackFullyDemanded(uint32_t track_id) const;
@@ -81,6 +82,7 @@ public:
 
 	// RtpRtcpPacketizerInterface Implementation
 	bool OnRtpPacketized(std::shared_ptr<RtpPacket> packet) override;
+	bool NeedsRawRtpFanout(uint32_t track_id) const override;
 
 private:
 	void RebuildDemandedTracksUnlocked();
@@ -184,6 +186,7 @@ private:
 	std::map<uint32_t, std::shared_ptr<PaceGroup>> _pace_groups;
 	std::map<uint32_t, std::shared_ptr<FramePacer>> _pacers;
 	mutable std::shared_mutex _pacers_lock;
+	mutable std::shared_mutex _inline_packetize_lock;
 	std::atomic<bool> _stopping{false};
 
 	ov::Queue<std::shared_ptr<MediaPacket>> _initial_media_packet_buffer;
@@ -194,6 +197,7 @@ private:
 		std::unordered_set<uint32_t> current_track_ids;
 		std::unordered_set<uint32_t> next_track_ids;
 		bool red_enabled = false;
+		bool ulpfec_enabled = false;
 	};
 	std::unordered_map<session_id_t, SessionTrackDemand> _session_demanded_tracks;
 	// Union of every session's current-rendition tracks (full packetize).
@@ -202,6 +206,9 @@ private:
 	std::unordered_set<uint32_t> _demanded_tracks;
 	// track_id -> sessions that currently or pending-next need that track
 	std::unordered_map<uint32_t, std::unordered_set<session_id_t>> _track_interested_sessions;
+	// Tracks where >= 1 interested session has red_enabled=false (needs raw RTP
+	// fan-out alongside RED when Ulpfec is on, e.g. WHEP and non-RED peers).
+	std::unordered_set<uint32_t> _tracks_needing_raw_rtp;
 	mutable std::shared_mutex _demand_lock;
 	// A pending ABR target is packetized from its keyframe on: the session switches only when that
 	// keyframe leaves the pacer, and frames arriving meanwhile would otherwise be cut as keyframe-only.

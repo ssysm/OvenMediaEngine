@@ -13,9 +13,19 @@ RtpHistory::RtpHistory(uint8_t origin_payload_type, uint8_t rtx_payload_type, ui
 // Converting to RtxRtpPacket
 bool RtpHistory::StoreRtpPacket(const std::shared_ptr<RtpPacket> &packet)
 {
-	std::lock_guard<std::shared_mutex> guard(_history_lock);
+	auto index = GetIndex(packet->SequenceNumber());
 
-	_history[GetIndex(packet->SequenceNumber())] = packet;
+	// Keep lock order _history_lock -> _history_cache_lock so an in-flight
+	// GetRtxRtpPacket cannot repopulate the cache with the evicted slot's packet.
+	std::lock_guard<std::shared_mutex> guard(_history_lock);
+	_history[index] = packet;
+
+	// The cached RTX packet for this slot was made from the packet just replaced. Its original
+	// sequence number matches again after the 16-bit sequence wraps (every 65536 packets, a few
+	// minutes of video), and a NACK then got that minutes-old payload, which the session sends
+	// under the NACKed sequence number: the receiver assembles a broken frame and waits for a keyframe.
+	std::lock_guard<std::shared_mutex> cache_guard(_history_cache_lock);
+	_history_cache.erase(index);
 
 	return true;
 }
@@ -51,11 +61,16 @@ std::shared_ptr<RtxRtpPacket> RtpHistory::GetRtxRtpPacket(uint16_t seq_no)
 		//if(elapsed_ms < VALID_TIME_MS_STORED_RTP_PACKET)
 		if(rtp_packet->SequenceNumber() == seq_no)
 		{
-			// Create Rtx Packet and store it
+			// Create Rtx Packet and store it only if the slot still holds the same packet
 			auto rtx_packet = std::make_shared<RtxRtpPacket>(GetRtxSsrc(), GetRtxPayloadType(), *rtp_packet);
 
-			std::lock_guard<std::shared_mutex> cache_write_guard(_history_cache_lock);
-			_history_cache[index] = rtx_packet;
+			std::shared_lock<std::shared_mutex> recheck_guard(_history_lock);
+			auto current_item = _history.find(index);
+			if(current_item != _history.end() && current_item->second == rtp_packet)
+			{
+				std::lock_guard<std::shared_mutex> cache_write_guard(_history_cache_lock);
+				_history_cache[index] = rtx_packet;
+			}
 			
 			return rtx_packet;
 		}

@@ -11,7 +11,9 @@
 #include <base/info/application.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 
 #include "rtc_application.h"
 
@@ -105,6 +107,30 @@ protected:
 		stream->_jitter_buffer_enabled = true;
 		stream->_jitter_buffer_max_ms  = max_jitter_ms;
 	}
+
+	static std::shared_ptr<RtpPacketizer> AddH264UlpfecPacketizer(const std::shared_ptr<RtcStream> &stream, uint32_t track_id)
+	{
+		auto video = std::make_shared<MediaTrack>();
+		video->SetId(track_id);
+		video->SetMediaType(cmn::MediaType::Video);
+		video->SetCodecId(cmn::MediaCodecId::H264);
+		video->SetTimeBase(1, 90000);
+		stream->_video_ssrc		= 1000;
+		stream->_ulpfec_enabled = true;
+		stream->AddTrack(video);
+		stream->AddPacketizer(video);
+		return stream->GetPacketizer(track_id);
+	}
+
+	static void SetPacerEnabled(const std::shared_ptr<RtcStream> &stream, bool enabled)
+	{
+		stream->_pacer_enabled = enabled;
+	}
+
+	static void PacketizeVideoInline(const std::shared_ptr<RtcStream> &stream, const std::shared_ptr<MediaPacket> &pkt)
+	{
+		stream->PacketizeVideoFrame(pkt);
+	}
 };
 
 // A stream that never started is released once it is stopped, with the packetizers it holds.
@@ -184,4 +210,111 @@ TEST_F(RtcStreamStopTest, PendingRungHoldScalesWithPacingDelay)
 
 	stream->ClearSessionDemandedTracks(dummy_session->GetId());
 	EXPECT_TRUE(stream->EnterStop(pub::Stream::StopCause::StreamDeleted));
+}
+
+// Non-RED sessions (such as WHEP) must receive raw RTP alongside RED when ULPFEC is on,
+// while RED-only viewers skip raw RTP fan-out on the hot path.
+TEST_F(RtcStreamStopTest, NeedsRawRtpFanoutTracksNonRedSessions)
+{
+	auto app	= std::make_shared<RtcApplication>(nullptr, TestApplicationInfo::GetInvalidApplication(), nullptr, nullptr);
+	auto stream = RtcStream::Create(app, info::Stream(*app, StreamSourceType::Ovt), 0);
+	ASSERT_NE(stream, nullptr);
+	ASSERT_TRUE(stream->EnterStart());
+
+	auto red_session = std::make_shared<RtcSession>(info::Session(*stream, 10), nullptr, nullptr, stream, "test",
+													std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer), nullptr,
+													nullptr, 0, nullptr);
+	auto whep_session = std::make_shared<RtcSession>(info::Session(*stream, 11), nullptr, nullptr, stream, "test",
+													 std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer), nullptr,
+													 nullptr, 0, nullptr);
+
+	// Only RED viewer on track 1: raw RTP fan-out not needed
+	stream->SetSessionDemandedTracks(red_session, {1}, {}, /*red_enabled=*/true);
+	EXPECT_FALSE(stream->NeedsRawRtpFanout(1));
+
+	// Add non-RED (WHEP) viewer on track 1: raw RTP fan-out enabled
+	stream->SetSessionDemandedTracks(whep_session, {1}, {}, /*red_enabled=*/false);
+	EXPECT_TRUE(stream->NeedsRawRtpFanout(1));
+
+	// Remove non-RED viewer: back to RED-only
+	stream->ClearSessionDemandedTracks(whep_session->GetId());
+	EXPECT_FALSE(stream->NeedsRawRtpFanout(1));
+
+	stream->ClearSessionDemandedTracks(red_session->GetId());
+	EXPECT_TRUE(stream->EnterStop(pub::Stream::StopCause::StreamDeleted));
+}
+
+// Stopping a stream while inline ULPFEC packetization is concurrently running must wait
+// for admitted inline packetizers to exit, join UlpfecEncodeWorker, and release both
+// RtpPacketizer and RtcStream cleanly with no leaks or races.
+TEST_F(RtcStreamStopTest, StopJoinsUlpfecEncodeWorkerAndReleasesStream)
+{
+	auto app	= std::make_shared<RtcApplication>(nullptr, TestApplicationInfo::GetInvalidApplication(), nullptr, nullptr);
+	auto stream = RtcStream::Create(app, info::Stream(*app, StreamSourceType::Ovt), 0);
+	ASSERT_NE(stream, nullptr);
+	ASSERT_TRUE(stream->EnterStart());
+
+	SetPacerEnabled(stream, false);
+	auto packetizer = AddH264UlpfecPacketizer(stream, 1);
+	ASSERT_NE(packetizer, nullptr);
+
+	auto dummy_session = std::make_shared<RtcSession>(info::Session(*stream, 99), nullptr, nullptr, stream, "test",
+													  std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer), nullptr,
+													  nullptr, 0, nullptr);
+	stream->SetSessionDemandedTracks(dummy_session, {1}, {}, /*red_enabled=*/true, /*ulpfec_enabled=*/true);
+
+	// Build a large H.264 keyframe MediaPacket so inline packetization + ULPFEC runs non-trivially.
+	std::vector<uint8_t> nal(40000, 0x22);
+	nal[0] = 0x65;
+	auto make_keyframe = [&](int64_t pts) {
+		auto pkt = std::make_shared<MediaPacket>(cmn::MediaType::Video, 1, nal.data(), nal.size(),
+												 pts, pts, 3000, MediaPacketFlag::Key,
+												 cmn::BitstreamFormat::H264_ANNEXB, cmn::PacketType::NALU);
+		FragmentationHeader frag;
+		frag.fragmentation_offset.push_back(0);
+		frag.fragmentation_length.push_back(nal.size());
+		pkt->SetFragHeader(&frag);
+		return pkt;
+	};
+
+	// Prime the UlpfecEncodeWorker once before racing Stop().
+	PacketizeVideoInline(stream, make_keyframe(0));
+
+	std::weak_ptr<RtpPacketizer> weak_packetizer = packetizer;
+	packetizer.reset();
+	std::weak_ptr<RtcStream> weak_stream = stream;
+
+	std::atomic<bool> producer_active{false};
+	std::atomic<bool> stop_producer{false};
+	std::thread inline_producer([&]() {
+		int64_t pts = 3000;
+		while (stop_producer.load(std::memory_order_acquire) == false)
+		{
+			producer_active.store(true, std::memory_order_release);
+			stream->SendVideoFrame(make_keyframe(pts));
+			pts += 3000;
+		}
+	});
+
+	while (producer_active.load(std::memory_order_acquire) == false)
+	{
+		std::this_thread::yield();
+	}
+	// Let inline packetization run concurrently as Stop() begins.
+	std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+	EXPECT_TRUE(stream->EnterStop(pub::Stream::StopCause::StreamDeleted));
+
+	// Stop() must have drained admitted inline packetizers and destroyed RtpPacketizer
+	// before returning, even while the producer loop is still attempting late sends.
+	EXPECT_TRUE(weak_packetizer.expired());
+
+	stop_producer.store(true, std::memory_order_release);
+	inline_producer.join();
+
+	stream->ClearSessionDemandedTracks(dummy_session->GetId());
+	dummy_session.reset();
+	stream.reset();
+
+	EXPECT_TRUE(weak_stream.expired());
 }

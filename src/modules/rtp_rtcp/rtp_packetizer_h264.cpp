@@ -36,6 +36,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "rtp_packetizer_h264.h"
 #include "base/ovlibrary/byte_io.h"
+#include "modules/bitstream/h264/h264_parser.h"
+#include "modules/bitstream/h264/h264_sei.h"
+#include "modules/bitstream/nalu/nal_unit_insertor.h"
+
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 RtpPacketizerH264::RtpPacketizerH264()
 	: _num_packets_left(0)
@@ -53,11 +60,42 @@ size_t RtpPacketizerH264::SetPayloadData(size_t max_payload_len, size_t last_pac
 	_last_packet_reduction_len = last_packet_reduction_len;
 	_packetization_mode = rtp_type_header->h26X.packetization_mode;
 
+	// Inspect any SPS in this access unit first so pic_timing SEI filtering reflects
+	// the active SPS's pic_struct_present_flag.
+	for (size_t i = 0; i < fragmentation->GetCount(); ++i)
+	{
+		const uint8_t* buffer = &payload_data[fragmentation->fragmentation_offset[i]];
+		size_t length = fragmentation->fragmentation_length[i];
+		if (length >= 1 && (buffer[0] & kTypeMask) == 7)
+		{
+			H264SPS sps;
+			if (H264Parser::ParseSPS(buffer, length, sps))
+			{
+				_sps_pic_struct_present = sps.IsPicStructPresent();
+			}
+			else
+			{
+				// Conservatively preserve pic_timing SEI when the SPS cannot be parsed.
+				_sps_pic_struct_present = true;
+			}
+		}
+	}
+
+	// OME_TEST_KEEP_AUD_SEI=1 sends them anyway, to compare
+	static const bool keep_all = std::getenv("OME_TEST_KEEP_AUD_SEI") != nullptr && std::string(std::getenv("OME_TEST_KEEP_AUD_SEI")) == "1";
 	for(size_t i = 0; i < fragmentation->GetCount(); ++i) 
 	{
 		const uint8_t* buffer = &payload_data[fragmentation->fragmentation_offset[i]];
 		size_t length = fragmentation->fragmentation_length[i];
+		if (keep_all == false && IsDispensableNalUnit(buffer, length, _sps_pic_struct_present))
+		{
+			continue;
+		}
 		_input_fragments.push_back(Fragment(buffer, length));
+	}
+	if (_input_fragments.empty())
+	{
+		return 0;
 	}
 
 	if(!GeneratePackets()) 
@@ -70,6 +108,113 @@ size_t RtpPacketizerH264::SetPayloadData(size_t max_payload_len, size_t last_pac
 		return 0;
 	}
 	return _num_packets_left;
+}
+
+bool RtpPacketizerH264::IsDispensableNalUnit(const uint8_t* nal, size_t length, bool pic_struct_present)
+{
+	if (nal == nullptr || length < 1)
+	{
+		return false;
+	}
+	const uint8_t type = nal[0] & 0x1F;
+	if (type == 9)  // access unit delimiter
+	{
+		return true;
+	}
+	if (type != 6)  // SEI
+	{
+		return false;
+	}
+	if (length < 2)
+	{
+		return false;
+	}
+
+	// Validate emulation-prevention framing before unescaping EBSP -> RBSP:
+	// in H.264 7.4.1, 0x00 0x00 0x03 may only precede 0x00..0x03, and unescaped
+	// 0x00 0x00 0x01 or 0x00 0x00 0x02 must not appear inside a NAL unit.
+	size_t zero_count = 0;
+	for (size_t i = 1; i < length; ++i)
+	{
+		const uint8_t byte = nal[i];
+		if (zero_count == 2)
+		{
+			if (byte == 0x03)
+			{
+				if (i + 1 >= length || nal[i + 1] > 0x03)
+				{
+					return false;
+				}
+				zero_count = 0;
+				continue;
+			}
+			if (byte == 0x01 || byte == 0x02)
+			{
+				return false;
+			}
+		}
+		zero_count = (byte == 0x00) ? (zero_count + 1) : 0;
+	}
+
+	auto ebsp = std::make_shared<ov::Data>(nal + 1, length - 1);
+	auto rbsp = NalUnitInsertor::RemoveEmulationPreventionBytes(ebsp);
+	if (rbsp == nullptr || rbsp->GetLength() < 2)
+	{
+		return false;
+	}
+
+	// Trailing zero bytes (e.g. a 4-byte start code's first byte) may follow rbsp_trailing_bits (0x80).
+	const uint8_t *rbsp_bytes = rbsp->GetDataAs<uint8_t>();
+	size_t trimmed = rbsp->GetLength();
+	while (trimmed > 0 && rbsp_bytes[trimmed - 1] == 0x00)
+	{
+		trimmed--;
+	}
+	if (trimmed == 0 || rbsp_bytes[trimmed - 1] != 0x80)
+	{
+		return false;
+	}
+
+	std::vector<H264SEI::Message> messages;
+	if (H264SEI::SplitMessages(rbsp, messages) == false || messages.empty())
+	{
+		return false;
+	}
+
+	// Confirm the parsed messages end exactly at rbsp_trailing_bits (0x80) so an 0x80 byte
+	// belonging to a payload is not mistaken for trailing bits.
+	size_t consumed = 0;
+	for (const auto &message : messages)
+	{
+		if (message.payload == nullptr)
+		{
+			return false;
+		}
+		consumed += (message.payload_type / 255) + 1;
+		const size_t payload_len = message.payload->GetLength();
+		consumed += (payload_len / 255) + 1;
+		consumed += payload_len;
+	}
+	if (consumed != trimmed - 1)
+	{
+		return false;
+	}
+
+	for (const auto &message : messages)
+	{
+		if (message.payload_type == H264SEI::PayloadType::BUFFERING_PERIOD)
+		{
+			continue;
+		}
+		if (message.payload_type == H264SEI::PayloadType::PICTURE_TIMING && pic_struct_present == false)
+		{
+			continue;
+		}
+		// Any non-timing SEI (captions, user data, recovery point, etc.) or pic_timing with
+		// pic_struct/field-frame repetition keeps the entire NAL unit intact.
+		return false;
+	}
+	return true;
 }
 
 bool RtpPacketizerH264::GeneratePackets() 

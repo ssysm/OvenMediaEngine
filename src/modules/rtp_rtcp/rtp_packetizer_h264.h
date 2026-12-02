@@ -61,6 +61,13 @@ public:
 
 	bool NextPacket(RtpPacket* rtp_packet) override;
 
+	// NAL units a WebRTC receiver does not use: access unit delimiters, and SEI that carries only HRD
+	// timing (buffering period, and picture timing when the SPS does not signal pic_struct). An
+	// encoder puts them in front of every frame, where they take an RTP packet of their own (a slice
+	// never fits beside them); libwebrtc drops AUD on receipt. Other SEI (captions, user data) and
+	// picture-timing SEI when pic_struct is present are kept.
+	static bool IsDispensableNalUnit(const uint8_t* nal, size_t length, bool pic_struct_present = false);
+
 private:
 	struct Fragment 
 	{
@@ -111,6 +118,7 @@ private:
 	size_t _last_packet_reduction_len;
 	size_t _num_packets_left;
 	H26XPacketizationMode _packetization_mode;
+	bool _sps_pic_struct_present = false;
 	std::deque<Fragment> _input_fragments;
 	std::queue<PacketUnit> _packets;
 };

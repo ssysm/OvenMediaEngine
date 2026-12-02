@@ -100,6 +100,19 @@ bool UlpfecGenerator::ShiftSequenceNumberBase(RtpPacket *packet, uint16_t delta)
 	return true;
 }
 
+bool UlpfecGenerator::SetSequenceNumberBase(RtpPacket *packet, uint16_t sequence_number_base)
+{
+	if ((packet == nullptr) || (packet->PayloadSize() < (RED_HEADER_SIZE + kFecHeaderSize)))
+	{
+		return false;
+	}
+
+	uint8_t *fec_header = packet->Payload() + RED_HEADER_SIZE;
+	ByteWriter<uint16_t>::WriteBigEndian(&fec_header[2], sequence_number_base);
+
+	return true;
+}
+
 void UlpfecGenerator::Encode()
 {
 	const size_t frame_packet_count = _frame_packets.size();

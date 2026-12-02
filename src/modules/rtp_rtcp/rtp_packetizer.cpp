@@ -8,14 +8,44 @@
 
 #define OV_LOG_TAG "RtpRtcp"
 
+namespace
+{
+	void ZeroHeaderExtension(RtpPacket &packet, uint8_t extension_id)
+	{
+		uint8_t *ext = packet.Extension(extension_id);
+		if (ext == nullptr)
+		{
+			return;
+		}
+
+		const uint8_t *header_end = packet.Header() + packet.HeadersSize();
+		if (packet.GetExtensionType() == RtpHeaderExtension::HeaderType::ONE_BYTE_HEADER)
+		{
+			const size_t value_len = static_cast<size_t>(ext[0] & 0x0F) + 1;
+			if (ext + 1 + value_len <= header_end)
+			{
+				::memset(ext + 1, 0, value_len);
+			}
+		}
+		else if (ext + 2 <= header_end)
+		{
+			const size_t value_len = ext[1];
+			if (ext + 2 + value_len <= header_end)
+			{
+				::memset(ext + 2, 0, value_len);
+			}
+		}
+	}
+}  // namespace
+
 RtpPacketizer::RtpPacketizer(const std::shared_ptr<RtpPacketizerInterface> &session)
 {
 	_stream = session;
 
 	_audio_configured = false;
 	_timestamp_offset = (uint32_t)rand();
-	_sequence_number = (uint16_t)rand();
-	_red_sequence_number = (uint16_t)rand();
+	_sequence_state->sequence_number = (uint16_t)rand();
+	_sequence_state->red_sequence_number = (uint16_t)rand();
 	_ulpfec_enabled = false;
 }
 
@@ -56,10 +86,6 @@ void RtpPacketizer::SetVideoCodec(cmn::MediaCodecId codec_type)
 	_audio_configured = false;
 	_video_codec_type = codec_type;
 	_packetizer = RtpPacketizingManager::Create(codec_type);
-
-	// RTP Extension
-	_framemarking_extension = std::make_shared<RtpHeaderExtensionFrameMarking>();
-	_rtp_extensions.AddExtention(_framemarking_extension);
 }
 
 void RtpPacketizer::SetAudioCodec(cmn::MediaCodecId codec_type)
@@ -86,7 +112,8 @@ void RtpPacketizer::EnableTransportCc(uint16_t dummy_seq_num)
 void RtpPacketizer::EnableAbsSendTime()
 {
 	_abs_send_time_extension = std::make_shared<RtpHeaderExtensionAbsSendTime>();
-	_abs_send_time_extension->SetAbsSendTimeMs(ov::Clock::NowMSec());
+	// The actual send time is stamped per session just before transmission.
+	_abs_send_time_extension->SetAbsSendTime(0);
 	_rtp_extensions.AddExtention(_abs_send_time_extension);
 }
 
@@ -110,9 +137,10 @@ void RtpPacketizer::SetCsrcs(const std::vector<uint32_t> &csrcs)
 	_csrcs = csrcs;
 }
 
-void RtpPacketizer::SetUlpfec(uint8_t red_payload_type, uint8_t ulpfec_payload_type)
+void RtpPacketizer::SetUlpfec(uint8_t red_payload_type, uint8_t ulpfec_payload_type, bool generate_fec)
 {
 	_ulpfec_enabled = true;
+	_ulpfec_generate_fec = generate_fec;
 	_red_payload_type = red_payload_type;
 	_ulpfec_payload_type = ulpfec_payload_type;
 }
@@ -149,6 +177,9 @@ bool RtpPacketizer::PacketizeVideo(cmn::MediaCodecId video_type,
 
 	std::shared_ptr<RtpPacket> rtp_header_template, red_rtp_header_template;
 	std::shared_ptr<RtpPacket> last_rtp_header, last_red_rtp_header;
+
+	// Parity for earlier frames goes out before this frame's media is numbered.
+	EmitReadyFec();
 
 	rtp_header_template = AllocatePacket();
 	rtp_header_template->SetTimestamp(rtp_timestamp);
@@ -192,16 +223,9 @@ bool RtpPacketizer::PacketizeVideo(cmn::MediaCodecId video_type,
 
 		packet->SetVideoPacket(true);
 
-		_framemarking_extension->Reset();
-
 		if(i == 0)
 		{
 			packet->SetFirstPacketOfFrame(true);
-			_framemarking_extension->SetStartOfFrame();
-		}
-		else if(last == true)
-		{
-			_framemarking_extension->SetEndOfFrame();
 		}
 
 		// `RtpFrameBoundaryDetector` fills this in on the receive side only,
@@ -211,7 +235,6 @@ bool RtpPacketizer::PacketizeVideo(cmn::MediaCodecId video_type,
 		if(frame_type == FrameType::VideoFrameKey)
 		{
 			packet->SetKeyframe(true);
-			_framemarking_extension->SetIndependentFrame();
 		}
 
 		packet->SetNTPTimestamp(ntp_timestamp);
@@ -225,12 +248,20 @@ bool RtpPacketizer::PacketizeVideo(cmn::MediaCodecId video_type,
 		}
 
 		_rtp_packet_count ++;
-		_stream->OnRtpPacketized(packet);
-
-		// RED First
-		if(_ulpfec_enabled)
+		// When ULPFEC/RED is enabled, RED peers only accept RED/FEC payloads.
+		// Skip raw fan-out unless some interested session did not negotiate RED
+		// (otherwise 4K bypass doubles send pressure enough to freeze).
+		if (_ulpfec_enabled)
 		{
+			if (_stream != nullptr && _stream->NeedsRawRtpFanout(_track_id))
+			{
+				_stream->OnRtpPacketized(packet);
+			}
 			GenerateRedAndFecPackets(packet);
+		}
+		else
+		{
+			_stream->OnRtpPacketized(packet);
 		}
 	}
 
@@ -239,52 +270,105 @@ bool RtpPacketizer::PacketizeVideo(cmn::MediaCodecId video_type,
 
 bool RtpPacketizer::GenerateRedAndFecPackets(const std::shared_ptr<RtpPacket> &packet)
 {
-	// Send RED
+	// Media RED first, then FEC. Encode/XOR on the marker packet used to run
+	// before OnRtpPacketized of that media packet — delaying the last slice of
+	// every 4K frame by the full FEC cost and opening decode gaps.
 	auto red_packet = PackageAsRed(packet);
 
 	// Separate the sequence number of the RED packet from RTP packet.
 	// Because FEC packet should not affect the sequence number of the RTP packet.
 	AssignSequenceNumber(red_packet.get(), true);
 
-	_ulpfec_generator.AddMediaPacket(packet, red_packet->SequenceNumber());
+	// The parity is computed on a copy with mutable per-session transport extensions zeroed,
+	// matching libwebrtc's receiver-side normalization prior to ULPFEC XOR recovery.
+	if (_ulpfec_generate_fec)
+	{
+		if (packet->IsFirstPacketOfFrame())
+		{
+			// A frame that never reached its last packet is left unprotected
+			_ulpfec_frame_packets.clear();
+		}
+		auto fec_media_copy = std::make_shared<RtpPacket>(*packet);
+		ZeroHeaderExtension(*fec_media_copy, RTP_HEADER_EXTENSION_TRANSPORT_CC_ID);
+		ZeroHeaderExtension(*fec_media_copy, RTP_HEADER_EXTENSION_ABS_SEND_TIME_ID);
+		_ulpfec_frame_packets.push_back({std::move(fec_media_copy), red_packet->SequenceNumber()});
+	}
 
 	// Adjust completed red packet's payload offset and size for RTX packet
 	red_packet->PackageAsRtp();
 	_stream->OnRtpPacketized(red_packet);
 
-	if (_ulpfec_generator.IsAvailableFecPackets() == false)
+	// Encode/XOR of a 4K keyframe used to run inline on the packetize thread
+	// at the frame's last packet and HOL-stall the next frame (>=200ms Chrome gaps,
+	// packetsLost=0). Media RED is already on the wire above; the frame's
+	// copies go to this packetizer's single Encode worker. Its parity is
+	// emitted right behind the frame when the worker finishes within
+	// kFecEmitWait (the usual case), else at the next frame boundary.
+	//
+	// Parity a frame late carries that frame's (older) RTP timestamp beside the
+	// next frame's media: Chrome then measured 33 ms of RTP jitter on a clean
+	// path, and on a real desktop (GPU decode, real display) showed ~24 of 30
+	// fps. With ULPFEC off, or parity right behind its frame: 2 ms, ~30 fps.
+	if (_ulpfec_generate_fec == false || packet->IsLastPacketOfFrame() == false)
 	{
 		return true;
 	}
 
-	// FEC packets go with their frame (track, timestamps, the extensions a session stamps) but mark no frame boundary
-	_framemarking_extension->Reset();
-
-	auto fec_header = AllocatePacket();
-	fec_header->SetTimestamp(packet->Timestamp());
-	fec_header->SetNTPTimestamp(packet->NTPTimestamp());
-	fec_header->SetTrackId(_track_id);
-	fec_header->SetVideoPacket(true);
-	fec_header->SetExtensions(_rtp_extensions);
-
-	while (_ulpfec_generator.IsAvailableFecPackets())
+	if (_ulpfec_worker == nullptr)
 	{
-		auto fec_packet = std::make_shared<RedRtpPacket>(_red_payload_type, _ulpfec_payload_type, *fec_header);
-		fec_packet->SetUlpfec(true, _payload_type);
+		_ulpfec_worker = std::make_unique<UlpfecEncodeWorker>(ov::String::FormatString("RtcFec%u", _track_id).CStr());
+	}
+	_ulpfec_worker->Submit(packet->Timestamp(), packet->NTPTimestamp(), std::move(_ulpfec_frame_packets));
+	_ulpfec_frame_packets.clear();
+	if (_ulpfec_worker->WaitIdle(_fec_emit_wait))
+	{
+		EmitReadyFec();
+	}
 
-		if (_ulpfec_generator.NextPacket(fec_packet.get()) == false)
+	return true;
+}
+
+void RtpPacketizer::EmitReadyFec()
+{
+	if (_ulpfec_worker == nullptr)
+	{
+		return;
+	}
+
+	// Runs on the packetize thread between frames, so parity never takes RED
+	// sequence numbers in the middle of a frame
+	for (auto &result : _ulpfec_worker->TakeResults())
+	{
+		if (result.generator->IsAvailableFecPackets() == false)
 		{
 			continue;
 		}
 
-		AssignSequenceNumber(fec_packet.get(), true);
-		fec_packet->PackageAsRtp();
+		// FEC packets go with their frame: track, timestamps and the extensions a session stamps
+		auto fec_header = AllocatePacket();
+		fec_header->SetTimestamp(result.timestamp);
+		fec_header->SetNTPTimestamp(result.ntp_timestamp);
+		fec_header->SetTrackId(_track_id);
+		fec_header->SetVideoPacket(true);
+		fec_header->SetExtensions(_rtp_extensions);
 
-		_rtp_packet_count++;
-		_stream->OnRtpPacketized(fec_packet);
+		while (result.generator->IsAvailableFecPackets())
+		{
+			auto fec_packet = std::make_shared<RedRtpPacket>(_red_payload_type, _ulpfec_payload_type, *fec_header);
+			fec_packet->SetUlpfec(true, _payload_type);
+
+			if (result.generator->NextPacket(fec_packet.get()) == false)
+			{
+				continue;
+			}
+
+			AssignSequenceNumber(fec_packet.get(), true);
+			fec_packet->PackageAsRtp();
+
+			_rtp_packet_count++;
+			_stream->OnRtpPacketized(fec_packet);
+		}
 	}
-
-	return true;
 }
 
 bool RtpPacketizer::PacketizeAudio(FrameType frame_type,
@@ -355,13 +439,14 @@ std::shared_ptr<RtpPacket> RtpPacketizer::AllocatePacket()
 
 bool RtpPacketizer::AssignSequenceNumber(RtpPacket *packet, bool red)
 {
-	if(!red)
+	std::lock_guard<std::mutex> lock(_sequence_state->mutex);
+	if (!red)
 	{
-		packet->SetSequenceNumber(_sequence_number++);
+		packet->SetSequenceNumber(_sequence_state->sequence_number++);
 	}
 	else
 	{
-		packet->SetSequenceNumber(_red_sequence_number++);
+		packet->SetSequenceNumber(_sequence_state->red_sequence_number++);
 	}
 
 	return true;
